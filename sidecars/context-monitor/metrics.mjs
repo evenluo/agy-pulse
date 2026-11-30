@@ -18,8 +18,32 @@ const TRANSCRIPT_CACHE_MAX = 64;
 const transcriptCache = new Map();
 const PLACEHOLDER_MODEL_ID_RE = /^MODEL_PLACEHOLDER_/i;
 
-function isOpaquePlaceholderModelId(id) {
+export function isOpaquePlaceholderModelId(id) {
   return PLACEHOLDER_MODEL_ID_RE.test(String(id || '').trim());
+}
+
+export function firstNonEmptyModelName(...candidates) {
+  for (const c of candidates) {
+    const s = String(c || '').trim();
+    if (s) return s;
+  }
+  return '';
+}
+
+export function firstConcreteModelName(...candidates) {
+  for (const c of candidates) {
+    const s = String(c || '').trim();
+    if (s && !isOpaquePlaceholderModelId(s)) return s;
+  }
+  return '';
+}
+
+function firstPlaceholderModelId(...candidates) {
+  for (const c of candidates) {
+    const s = String(c || '').trim();
+    if (s && isOpaquePlaceholderModelId(s)) return s;
+  }
+  return '';
 }
 
 function realPath(p) {
@@ -86,6 +110,60 @@ const DEFAULT_PHYSICAL_MAX_CONTEXT = 1048576; // 1M physical window for Gemini 3
 // community measurements put it at about 256k tokens on Gemini 3.8 Flash
 // (https://github.com/google-antigravity/antigravity-cli/issues/878).
 const DEFAULT_COMPACTION_MAX_CONTEXT = 256000;
+
+function positiveTokenLimit(val) {
+  const n = Number(val);
+  return Number.isFinite(n) && n > 0 ? Math.trunc(n) : 0;
+}
+
+function compactionInheritanceFamily(turn) {
+  const parts = [turn?.model, turn?.modelId]
+    .map((s) => String(s || '').trim())
+    .filter((s) => s && s !== 'Gemini' && !isOpaquePlaceholderModelId(s));
+  if (parts.length === 0) return '';
+  const m = parts.join(' ').toLowerCase();
+  if (/\b(?:argon|carbon|neon|hydrogen)\b/.test(m) || /\bgemini[- ]?4(?:\.\d+)?\b/.test(m)) {
+    return 'gemini_4';
+  }
+  if (/\b(?:claude|opus|sonnet|haiku)\b/.test(m)) return 'claude';
+  if (/\bgemini[- ]?3(?:\.\d+)?\b/.test(m)) return 'gemini_3';
+  if (/\bgemini[- ]?2\.5\b/.test(m)) return 'gemini_2_5';
+  return '';
+}
+
+function isSameConcreteModel(a, b) {
+  const sameId = (x, y) => {
+    const sx = String(x || '').trim();
+    const sy = String(y || '').trim();
+    return Boolean(sx && sy && sx === sy && sx !== 'Gemini' && !isOpaquePlaceholderModelId(sx));
+  };
+  return sameId(a?.model, b?.model) || sameId(a?.modelId, b?.modelId);
+}
+
+function resolveCompactionLimit(turns, targetTurn, rpcConnected) {
+  if (targetTurn) {
+    for (let i = turns.length - 1; i >= 0; i--) {
+      const t = turns[i];
+      if (t._hostCompactionMaxContext > 0 && (t === targetTurn || isSameConcreteModel(t, targetTurn))) {
+        return { limit: t._hostCompactionMaxContext, source: 'rpc', fallbackReason: '' };
+      }
+    }
+    const targetFamily = compactionInheritanceFamily(targetTurn);
+    if (targetFamily) {
+      for (let i = turns.length - 1; i >= 0; i--) {
+        const t = turns[i];
+        if (t._hostCompactionMaxContext > 0 && compactionInheritanceFamily(t) === targetFamily) {
+          return { limit: t._hostCompactionMaxContext, source: 'rpc', fallbackReason: '' };
+        }
+      }
+    }
+  }
+  return {
+    limit: DEFAULT_COMPACTION_MAX_CONTEXT,
+    source: 'fallback',
+    fallbackReason: rpcConnected ? 'missing_rpc_limit' : 'no_rpc',
+  };
+}
 // Transcript durations are gaps between step timestamps (1-second resolution, TTFT
 // and any wait for tool approval included), so the TPS estimate filters them:
 const TRANSCRIPT_MIN_TPS = 8; // a slower gap is treated as a wait, not generation
@@ -130,6 +208,72 @@ async function callLsRpc(method, body, timeoutMs = 2500) {
   } finally {
     clearTimeout(timer);
   }
+}
+
+const LS_CATALOG_CACHE_MAX = 8;
+const LS_CATALOG_TTL_MS = 5 * 60_000;
+const LS_CATALOG_EMPTY_TTL_MS = 30_000;
+const lsModelCatalogCache = new Map();
+const LS_METADATA_BODY = {
+  metadata: { ideName: 'antigravity', extensionName: 'antigravity', locale: 'en' },
+};
+
+function extractModelLabelsFromPayload(payload) {
+  const map = new Map();
+  if (!payload || typeof payload !== 'object') return map;
+  const configs =
+    payload.clientModelConfigs ||
+    payload.cascadeModelConfigData?.clientModelConfigs ||
+    payload.userStatus?.cascadeModelConfigData?.clientModelConfigs ||
+    [];
+  if (!Array.isArray(configs)) return map;
+  for (const cfg of configs) {
+    if (!cfg || typeof cfg !== 'object') continue;
+    const label = String(cfg.label || cfg.displayName || '').trim();
+    if (!label || isOpaquePlaceholderModelId(label)) continue;
+    for (const key of [cfg.modelOrAlias?.model, cfg.modelOrAlias?.alias, cfg.model]) {
+      const k = String(key || '').trim();
+      if (k && !map.has(k)) {
+        map.set(k, label);
+      }
+    }
+  }
+  return map;
+}
+
+async function fetchLsModelCatalog(timeoutMs = 1000) {
+  const lsAddr = process.env.ANTIGRAVITY_LS_ADDRESS || '';
+  const csrfToken = process.env.ANTIGRAVITY_CSRF_TOKEN || '';
+  if (!lsAddr || !csrfToken) return new Map();
+
+  const cacheKey = `${lsAddr}|${csrfToken}`;
+  const now = Date.now();
+  const cached = lsModelCatalogCache.get(cacheKey);
+  if (cached && cached.expiresAt > now) {
+    lsModelCatalogCache.delete(cacheKey);
+    lsModelCatalogCache.set(cacheKey, cached);
+    return cached.map;
+  }
+
+  const rpcTimeout = Math.min(Number(timeoutMs) || 1000, 1000);
+  let map = extractModelLabelsFromPayload(
+    await callLsRpc('GetCommandModelConfigs', LS_METADATA_BODY, rpcTimeout)
+  );
+  if (map.size === 0) {
+    map = extractModelLabelsFromPayload(
+      await callLsRpc('GetUserStatus', LS_METADATA_BODY, rpcTimeout)
+    );
+  }
+
+  lsModelCatalogCache.delete(cacheKey);
+  if (lsModelCatalogCache.size >= LS_CATALOG_CACHE_MAX) {
+    lsModelCatalogCache.delete(lsModelCatalogCache.keys().next().value);
+  }
+  lsModelCatalogCache.set(cacheKey, {
+    map,
+    expiresAt: Date.now() + (map.size > 0 ? LS_CATALOG_TTL_MS : LS_CATALOG_EMPTY_TTL_MS),
+  });
+  return map;
 }
 
 export function discoverLocalTranscripts() {
@@ -243,16 +387,31 @@ function parseTranscriptRaw(transcriptPath) {
         )) {
           const fromModel = mmFull[1].trim();
           const toModel = mmFull[2].trim();
-          if (!currentModel && fromModel && fromModel !== 'None') {
+          if (
+            (!currentModel || isOpaquePlaceholderModelId(currentModel)) &&
+            fromModel &&
+            fromModel !== 'None' &&
+            !isOpaquePlaceholderModelId(fromModel)
+          ) {
             for (const prevTurn of rawTurns) {
-              if (!prevTurn.model) {
+              if (
+                !prevTurn.model ||
+                isOpaquePlaceholderModelId(prevTurn.model) ||
+                prevTurn._displayFromSlug
+              ) {
                 prevTurn.model = fromModel;
-                prevTurn.modelId = fromModel;
+                prevTurn._displayFromSlug = false;
+                if (!prevTurn.modelId || isOpaquePlaceholderModelId(prevTurn.modelId)) {
+                  prevTurn.modelId = fromModel;
+                }
+                prevTurn.hasExplicitModel = true;
               }
             }
           }
           currentModel = toModel;
-          modelHint = toModel;
+          if (!isOpaquePlaceholderModelId(toModel) || !modelHint || isOpaquePlaceholderModelId(modelHint)) {
+            modelHint = toModel;
+          }
         }
       }
     }
@@ -288,12 +447,23 @@ function parseTranscriptRaw(transcriptPath) {
         }
       }
 
-      const stepModelId = s.model || s.model_id || s.response_model || currentModel || '';
-      if (stepModelId && !modelHint) {
+      const rawStepModel = firstNonEmptyModelName(s.model, s.model_id, s.response_model);
+      const concreteStepModel = firstConcreteModelName(s.model, s.model_id, s.response_model);
+      const stepModelId = concreteStepModel || rawStepModel || currentModel || '';
+      if (concreteStepModel && (!modelHint || isOpaquePlaceholderModelId(modelHint))) {
+        modelHint = concreteStepModel;
+      } else if (stepModelId && !modelHint) {
         modelHint = stepModelId;
       }
 
-      const explicitModel = currentModel || stepModelId || '';
+      const explicitModel =
+        firstConcreteModelName(currentModel, stepModelId) ||
+        firstNonEmptyModelName(currentModel, stepModelId);
+      const displayFromSlug = Boolean(
+        !firstConcreteModelName(currentModel) &&
+          concreteStepModel &&
+          explicitModel === concreteStepModel
+      );
       rawTurns.push({
         turn: rawTurns.length + 1,
         stepIndex: s.step_index ?? i,
@@ -303,6 +473,15 @@ function parseTranscriptRaw(transcriptPath) {
         model: explicitModel,
         modelId: stepModelId || currentModel || '',
         hasExplicitModel: Boolean(explicitModel),
+        _stepModelId: concreteStepModel,
+        _placeholderModelId: firstPlaceholderModelId(
+          s.model,
+          s.model_id,
+          s.response_model,
+          currentModel
+        ),
+        _hasBackendModelId: Boolean(concreteStepModel),
+        _displayFromSlug: displayFromSlug,
         inUncached,
         inCached,
         cacheWriteTokens: 0,
@@ -310,6 +489,8 @@ function parseTranscriptRaw(transcriptPath) {
         contextUsed: totalInput,
         maxContext: DEFAULT_PHYSICAL_MAX_CONTEXT,
         compactionMaxContext: DEFAULT_COMPACTION_MAX_CONTEXT,
+        compactionLimitSource: 'fallback',
+        _hostCompactionMaxContext: 0,
         cacheHitRate: totalInput > 0 ? (inCached / totalInput) * 100 : 0,
         outTokens,
         thinkTokens: 0,
@@ -330,12 +511,23 @@ function parseTranscriptRaw(transcriptPath) {
   return {
     rawTurns,
     firstUserPrompt,
-    detectedModel: currentModel || modelHint || '',
+    detectedModel:
+      firstConcreteModelName(currentModel, modelHint) ||
+      firstNonEmptyModelName(currentModel, modelHint),
     checkpointCount,
   };
 }
 
-export function parseTranscriptMetrics(transcriptPath, fallbackModelName) {
+function stripInternalTurnFields(t) {
+  delete t._stepModelId;
+  delete t._placeholderModelId;
+  delete t._hasBackendModelId;
+  delete t._displayFromSlug;
+  delete t._hostCompactionMaxContext;
+  return t;
+}
+
+function loadTranscriptMetrics(transcriptPath, fallbackModelName) {
   if (!transcriptPath || !existsSync(transcriptPath)) {
     return { turns: [], firstUserPrompt: '', modelHint: '', detectedModel: '', checkpointCount: 0 };
   }
@@ -364,7 +556,11 @@ export function parseTranscriptMetrics(transcriptPath, fallbackModelName) {
     transcriptCache.set(transcriptPath, cached);
   }
 
-  const fallbackModel = cached.detectedModel || fallbackModelName || 'Gemini 3.1 Pro (High)';
+  const fallbackModel =
+    firstConcreteModelName(cached.detectedModel, fallbackModelName) ||
+    cached.detectedModel ||
+    fallbackModelName ||
+    'Gemini 3.1 Pro (High)';
   const turns = cached.rawTurns.map((raw) => {
     const t = { ...raw };
     if (t.model) t.hasExplicitModel = true;
@@ -380,6 +576,14 @@ export function parseTranscriptMetrics(transcriptPath, fallbackModelName) {
     detectedModel: cached.detectedModel,
     checkpointCount: cached.checkpointCount,
   };
+}
+
+export function parseTranscriptMetrics(transcriptPath, fallbackModelName) {
+  const res = loadTranscriptMetrics(transcriptPath, fallbackModelName);
+  for (const t of res.turns) {
+    stripInternalTurnFields(t);
+  }
+  return res;
 }
 
 function quantile(values, q) {
@@ -450,6 +654,120 @@ function selectE2eSampleTurns(turns) {
   return evaluateE2eTurns(turns).sampleTurns;
 }
 
+function addToGroupMap(map, key, val) {
+  if (!key || !val) return;
+  if (!map.has(key)) map.set(key, new Set());
+  map.get(key).add(val);
+}
+
+function applySessionModelCollapse(turns) {
+  const concreteIdsByPlaceholder = new Map();
+  const displayNamesByPlaceholder = new Map();
+  const displayNamesByConcreteId = new Map();
+  const needsDisplayName = (t) => {
+    const modelName = String(t.model || '').trim();
+    return (
+      !modelName ||
+      modelName === 'Gemini' ||
+      isOpaquePlaceholderModelId(modelName) ||
+      Boolean(t._displayFromSlug)
+    );
+  };
+
+  for (const t of turns) {
+    const modelName = String(t.model || '').trim();
+    const modelId = String(t.modelId || '').trim();
+    const placeholderId = String(t._placeholderModelId || '').trim();
+    const hasDisplay = !needsDisplayName(t);
+    const hasBackend = Boolean(
+      t._hasBackendModelId && modelId && !isOpaquePlaceholderModelId(modelId)
+    );
+
+    if (placeholderId && hasBackend) {
+      addToGroupMap(concreteIdsByPlaceholder, placeholderId, modelId);
+    }
+    if (placeholderId && hasDisplay) {
+      addToGroupMap(displayNamesByPlaceholder, placeholderId, modelName);
+    }
+    if (hasBackend && hasDisplay && modelId !== modelName) {
+      addToGroupMap(displayNamesByConcreteId, modelId, modelName);
+    }
+  }
+
+  for (const t of turns) {
+    if (!needsDisplayName(t)) continue;
+    const modelName = String(t.model || '').trim();
+
+    const placeholderId = String(t._placeholderModelId || '').trim();
+    const placeholderNames = placeholderId ? displayNamesByPlaceholder.get(placeholderId) : null;
+    if (placeholderNames && placeholderNames.size === 1) {
+      t.model = placeholderNames.values().next().value;
+      t._displayFromSlug = false;
+      continue;
+    }
+
+    const modelId = String(t.modelId || '').trim();
+    const concreteNames =
+      t._hasBackendModelId && modelId && !isOpaquePlaceholderModelId(modelId)
+        ? displayNamesByConcreteId.get(modelId)
+        : null;
+    if (concreteNames && concreteNames.size === 1) {
+      t.model = concreteNames.values().next().value;
+      t._displayFromSlug = false;
+      continue;
+    }
+
+    if (
+      isOpaquePlaceholderModelId(modelName) &&
+      t._hasBackendModelId &&
+      modelId &&
+      !isOpaquePlaceholderModelId(modelId)
+    ) {
+      t.model = modelId;
+      t._displayFromSlug = true;
+    }
+  }
+
+  const concreteIdsByModel = new Map();
+  for (const t of turns) {
+    if (needsDisplayName(t)) continue;
+    const modelName = String(t.model || '').trim();
+    const modelId = String(t.modelId || '').trim();
+    if (!t._hasBackendModelId || !modelId || modelId === modelName || isOpaquePlaceholderModelId(modelId)) {
+      continue;
+    }
+    addToGroupMap(concreteIdsByModel, modelName, modelId);
+  }
+
+  for (const t of turns) {
+    if (t._hasBackendModelId && t.modelId && !isOpaquePlaceholderModelId(t.modelId)) continue;
+    const placeholderId = String(t._placeholderModelId || '').trim();
+    const concreteByPlaceholder = placeholderId ? concreteIdsByPlaceholder.get(placeholderId) : null;
+    if (concreteByPlaceholder && concreteByPlaceholder.size === 1) {
+      t.modelId = concreteByPlaceholder.values().next().value;
+      t._hasBackendModelId = true;
+      if (isOpaquePlaceholderModelId(String(t.model || '').trim())) {
+        const concreteNames = displayNamesByConcreteId.get(t.modelId);
+        if (concreteNames && concreteNames.size === 1) {
+          t.model = concreteNames.values().next().value;
+          t._displayFromSlug = false;
+        } else {
+          t.model = t.modelId;
+          t._displayFromSlug = true;
+        }
+      }
+      continue;
+    }
+
+    const modelName = String(t.model || '').trim();
+    const concreteByModel = concreteIdsByModel.get(modelName);
+    if (concreteByModel && concreteByModel.size === 1) {
+      t.modelId = concreteByModel.values().next().value;
+      t._hasBackendModelId = true;
+    }
+  }
+}
+
 export async function getConversationMetrics(requestedConvId, requestedPricing, options = {}) {
   const includeRecent = options.includeRecent !== false;
   const rpcTimeoutMs = Number(options.rpcTimeoutMs) || 2500;
@@ -485,7 +803,7 @@ export async function getConversationMetrics(requestedConvId, requestedPricing, 
   }
 
   const conversationId = requestedConvId || targetEntry?.conversationId || '';
-  const transcriptData = parseTranscriptMetrics(targetEntry?.transcriptPath, options.fallbackModel);
+  const transcriptData = loadTranscriptMetrics(targetEntry?.transcriptPath, options.fallbackModel);
 
   // Attempt RPC call to LanguageServerService for millisecond-level TTFT & streamingDuration
   const rpcMeta = conversationId
@@ -501,7 +819,10 @@ export async function getConversationMetrics(requestedConvId, requestedPricing, 
 
   const rpcItems = (rpcMeta?.generatorMetadata || []).filter((m) => m && m.chatModel);
   const turns = [];
-  let activeModel = transcriptData.modelHint || 'Gemini 3.1 Pro (High)';
+  let activeModel =
+    firstConcreteModelName(transcriptData.modelHint) ||
+    transcriptData.modelHint ||
+    'Gemini 3.1 Pro (High)';
   let latestTokenBreakdown = null;
   let maxRpcCheckpointIndex = 0;
 
@@ -518,6 +839,8 @@ export async function getConversationMetrics(requestedConvId, requestedPricing, 
     const mergedEntries = [];
     let firstRpcModel = '';
     let firstRpcModelId = '';
+    let firstRpcDisplayFromSlug = false;
+    let firstRpcPlaceholderId = '';
 
     for (let i = 0; i < rpcItems.length; i++) {
       const rItem = rpcItems[i];
@@ -576,21 +899,62 @@ export async function getConversationMetrics(requestedConvId, requestedPricing, 
       const e2eSource = hasRpcE2e ? 'rpc' : e2eSec > 0 ? 'transcript' : 'rpc';
 
       const contextUsed = totalInput > 0 ? totalInput : Number(ctxMeta.estimatedTokensUsed || 0);
-      const rpcCompactionLimit = Number(ctxMeta.maxContextTokens || DEFAULT_COMPACTION_MAX_CONTEXT);
+      const hostCompactionLimit = positiveTokenLimit(ctxMeta.maxContextTokens);
       const maxContext = DEFAULT_PHYSICAL_MAX_CONTEXT;
 
       const explicitTModel = tTurn?.hasExplicitModel ? tTurn.model : '';
       const explicitTModelId = tTurn?.hasExplicitModel ? tTurn.modelId : '';
+      const explicitTBackendId = tTurn?._stepModelId || '';
+      const rawPlaceholderId = firstPlaceholderModelId(
+        cm.model,
+        usage.model,
+        cm.responseModel,
+        cm.modelDisplayName,
+        explicitTModelId,
+        explicitTModel,
+        tTurn?._placeholderModelId
+      );
+      const concreteDisplay = firstConcreteModelName(
+        cm.modelDisplayName,
+        tTurn && !tTurn._displayFromSlug ? explicitTModel : ''
+      );
+      const concreteBackendId = firstConcreteModelName(
+        cm.responseModel,
+        usage.model,
+        cm.model,
+        explicitTBackendId
+      );
       const turnModelDisplay =
-        cm.modelDisplayName || explicitTModel || cm.responseModel || usage.model || activeModel;
+        concreteDisplay ||
+        firstConcreteModelName(
+          cm.responseModel,
+          usage.model,
+          cm.model,
+          explicitTModel,
+          explicitTModelId
+        ) ||
+        rawPlaceholderId ||
+        activeModel;
       const turnModelId =
-        cm.responseModel || usage.model || cm.model || explicitTModelId || turnModelDisplay;
+        concreteBackendId ||
+        firstNonEmptyModelName(
+          cm.responseModel,
+          usage.model,
+          cm.model,
+          explicitTModelId,
+          turnModelDisplay
+        );
+      const displayFromSlug = Boolean(
+        !concreteDisplay && concreteBackendId && turnModelDisplay === concreteBackendId
+      );
 
-      if (turnModelDisplay) {
+      if (turnModelDisplay && !isOpaquePlaceholderModelId(turnModelDisplay)) {
         activeModel = turnModelDisplay;
         if (!firstRpcModel) {
           firstRpcModel = turnModelDisplay;
-          firstRpcModelId = turnModelId;
+          firstRpcModelId = concreteBackendId || '';
+          firstRpcDisplayFromSlug = displayFromSlug;
+          firstRpcPlaceholderId = rawPlaceholderId || '';
         }
       }
 
@@ -611,13 +975,18 @@ export async function getConversationMetrics(requestedConvId, requestedPricing, 
           interrupted,
           model: turnModelDisplay,
           modelId: turnModelId,
+          _placeholderModelId: rawPlaceholderId,
+          _hasBackendModelId: Boolean(concreteBackendId),
+          _displayFromSlug: displayFromSlug,
           inUncached,
           inCached,
           cacheWriteTokens,
           totalInput,
           contextUsed,
           maxContext,
-          compactionMaxContext: rpcCompactionLimit,
+          compactionMaxContext: hostCompactionLimit || DEFAULT_COMPACTION_MAX_CONTEXT,
+          compactionLimitSource: hostCompactionLimit > 0 ? 'rpc' : 'fallback',
+          _hostCompactionMaxContext: hostCompactionLimit,
           cacheHitRate: totalInput > 0 ? (inCached / totalInput) * 100 : 0,
           outTokens,
           thinkTokens,
@@ -644,7 +1013,12 @@ export async function getConversationMetrics(requestedConvId, requestedPricing, 
       const modelId = tTurn.hasExplicitModel
         ? tTurn.modelId || model
         : firstRpcModelId || model;
-      const { hasStepIndex: _hs, hasExplicitModel: _hm, ...restTurn } = tTurn;
+      const {
+        hasStepIndex: _hs,
+        hasExplicitModel: _hm,
+        _stepModelId: _sm,
+        ...restTurn
+      } = tTurn;
       const numericStep = Number(tTurn.stepIndex);
       mergedEntries.push({
         sortStep: Number.isFinite(numericStep) ? numericStep : tIdx,
@@ -654,6 +1028,14 @@ export async function getConversationMetrics(requestedConvId, requestedPricing, 
           ...restTurn,
           model,
           modelId,
+          _placeholderModelId:
+            tTurn._placeholderModelId || (tTurn.hasExplicitModel ? '' : firstRpcPlaceholderId),
+          _hasBackendModelId: tTurn.hasExplicitModel
+            ? Boolean(tTurn._hasBackendModelId)
+            : Boolean(firstRpcModelId),
+          _displayFromSlug: tTurn.hasExplicitModel
+            ? Boolean(tTurn._displayFromSlug)
+            : firstRpcDisplayFromSlug,
         },
       });
     }
@@ -667,12 +1049,14 @@ export async function getConversationMetrics(requestedConvId, requestedPricing, 
       }
       turns.push(entry.turnObj);
     }
-    if (turns.length > 0 && turns[turns.length - 1].model) {
-      activeModel = turns[turns.length - 1].model;
-    }
   } else {
     for (let idx = 0; idx < transcriptData.turns.length; idx++) {
-      const { hasStepIndex: _hs, hasExplicitModel: _hm, ...restTurn } = transcriptData.turns[idx];
+      const {
+        hasStepIndex: _hs,
+        hasExplicitModel: _hm,
+        _stepModelId: _sm,
+        ...restTurn
+      } = transcriptData.turns[idx];
       turns.push({
         ...restTurn,
         turn: idx + 1,
@@ -682,33 +1066,64 @@ export async function getConversationMetrics(requestedConvId, requestedPricing, 
     }
   }
 
-  // Collapse placeholder (MODEL_PLACEHOLDER_*) and display-only modelIds onto a
-  // single concrete backend ID seen for the same display name in this session.
-  const concreteIdsByModel = new Map();
-  for (const t of turns) {
-    const modelName = String(t.model || '').trim();
-    const modelId = String(t.modelId || '').trim();
-    if (!modelName || modelName === 'Gemini') continue;
-    if (!modelId || modelId === modelName || isOpaquePlaceholderModelId(modelId)) continue;
-    if (!concreteIdsByModel.has(modelName)) concreteIdsByModel.set(modelName, new Set());
-    concreteIdsByModel.get(modelName).add(modelId);
-  }
-  for (const t of turns) {
-    const modelName = String(t.model || '').trim();
-    const modelId = String(t.modelId || '').trim();
-    const concreteIds = concreteIdsByModel.get(modelName);
-    if (
-      concreteIds &&
-      concreteIds.size === 1 &&
-      (!modelId || modelId === modelName || isOpaquePlaceholderModelId(modelId))
-    ) {
-      t.modelId = concreteIds.values().next().value;
+  // Stage A: bidirectional session-level collapse across placeholder enums, backend IDs, and display names
+  applySessionModelCollapse(turns);
+
+  // Stage B: lazy LS model catalog lookup only if any turn still has an unresolved placeholder or backend slug
+  const needsCatalog =
+    rpcItems.length > 0 &&
+    turns.some(
+      (t) => isOpaquePlaceholderModelId(t.model) || (t._displayFromSlug && t._placeholderModelId)
+    );
+  if (needsCatalog) {
+    const catalog = await fetchLsModelCatalog(rpcTimeoutMs);
+    if (catalog.size > 0) {
+      let updatedFromCatalog = false;
+      for (const t of turns) {
+        if (!isOpaquePlaceholderModelId(t.model) && !t._displayFromSlug) continue;
+        const candidates = [
+          t._placeholderModelId,
+          isOpaquePlaceholderModelId(t.model) ? t.model : '',
+          t.modelId,
+        ];
+        for (const key of candidates) {
+          const k = String(key || '').trim();
+          const label = k ? catalog.get(k) : '';
+          if (label && !isOpaquePlaceholderModelId(label)) {
+            t.model = label;
+            t._displayFromSlug = false;
+            updatedFromCatalog = true;
+            break;
+          }
+        }
+      }
+      if (updatedFromCatalog) {
+        applySessionModelCollapse(turns);
+      }
     }
+  }
+
+  const lastConcreteTurn = [...turns]
+    .reverse()
+    .find((t) => t.model && !isOpaquePlaceholderModelId(t.model));
+  if (lastConcreteTurn) {
+    activeModel = lastConcreteTurn.model;
+  } else if (turns.length > 0 && turns[turns.length - 1].model) {
+    activeModel = turns[turns.length - 1].model;
+  }
+
+  for (const t of turns) {
+    delete t._placeholderModelId;
+    delete t._hasBackendModelId;
+    delete t._displayFromSlug;
+    delete t._stepModelId;
   }
 
   // Compute per-turn cost using each turn's own model pricing (when requestedPricing === 'auto')
   for (const t of turns) {
-    const hasConcreteDisplay = Boolean(t.model && t.model !== 'Gemini');
+    const hasConcreteDisplay = Boolean(
+      t.model && t.model !== 'Gemini' && !isOpaquePlaceholderModelId(t.model)
+    );
     const includeId = t.modelId && (!hasConcreteDisplay || !/-worker\b/i.test(t.modelId));
     const pricingLookup = includeId ? `${t.model || ''} ${t.modelId}` : t.model || '';
     const turnPricingKey = resolvePricingProfileKey(pricingLookup, requestedPricing);
@@ -734,6 +1149,18 @@ export async function getConversationMetrics(requestedConvId, requestedPricing, 
   const ttftTurns = turns.filter((t) => !t.interrupted && t.ttftSec > 0);
 
   const currentTurn = [...turns].reverse().find((t) => t.contextUsed > 0) || lastTurn;
+  const rpcConnected = rpcItems.length > 0;
+  for (let i = 0; i < turns.length; i++) {
+    if (turns[i]._hostCompactionMaxContext === 0) {
+      const res = resolveCompactionLimit(turns.slice(0, i + 1), turns[i], rpcConnected);
+      turns[i].compactionMaxContext = res.limit;
+      turns[i].compactionLimitSource = res.source;
+    }
+  }
+  const resolvedCompaction = resolveCompactionLimit(turns, currentTurn, rpcConnected);
+  for (const t of turns) {
+    stripInternalTurnFields(t);
+  }
   const lastPerfTurn =
     [...turns].reverse().find((t) => !t.interrupted && (validE2eSet.has(t) || t.decodeTps > 0)) ||
     [...turns].reverse().find((t) => !t.interrupted && !t.stalled && t.e2eTps > 0) ||
@@ -908,7 +1335,9 @@ export async function getConversationMetrics(requestedConvId, requestedPricing, 
 
   const contextUsed = currentTurn?.contextUsed || 0;
   const maxContext = currentTurn?.maxContext || DEFAULT_PHYSICAL_MAX_CONTEXT;
-  const compactionMaxContext = currentTurn?.compactionMaxContext || DEFAULT_COMPACTION_MAX_CONTEXT;
+  const compactionMaxContext = resolvedCompaction.limit;
+  const compactionLimitSource = resolvedCompaction.source;
+  const compactionLimitFallbackReason = resolvedCompaction.fallbackReason;
   const contextUsedPct = maxContext > 0 ? (contextUsed / maxContext) * 100 : 0;
   const compactionUsedPct = compactionMaxContext > 0 ? (contextUsed / compactionMaxContext) * 100 : 0;
 
@@ -919,7 +1348,7 @@ export async function getConversationMetrics(requestedConvId, requestedPricing, 
   const topRecent = localList[0]
     ? `${localList[0].conversationId}:${Math.trunc(localList[0].mtimeMs)}`
     : '';
-  const etag = `v1:${conversationId}:${requestedPricing || 'auto'}:${pricingProfileKey}:${Math.trunc(targetEntry?.mtimeMs || 0)}:${targetEntry?.size || 0}:${rpcItems.length}:${summaryCheckpointCount}:${turns.length}:${lastStep}:${topRecent}`;
+  const etag = `v1:${conversationId}:${requestedPricing || 'auto'}:${pricingProfileKey}:${activeModel}:${modelStats.length}:${Math.trunc(targetEntry?.mtimeMs || 0)}:${targetEntry?.size || 0}:${rpcItems.length}:${summaryCheckpointCount}:${compactionMaxContext}:${compactionLimitSource}:${turns.length}:${lastStep}:${topRecent}`;
 
   return {
     etag,
@@ -929,7 +1358,7 @@ export async function getConversationMetrics(requestedConvId, requestedPricing, 
     title: transcriptData.firstUserPrompt || conversationId.slice(0, 8),
     model: activeModel || 'Gemini',
     detectedModel: rpcItems.length > 0 ? activeModel : transcriptData.detectedModel || '',
-    rpcConnected: rpcItems.length > 0,
+    rpcConnected,
     summary: {
       turnCount: turns.length,
       modelCount: modelStats.length,
@@ -939,6 +1368,8 @@ export async function getConversationMetrics(requestedConvId, requestedPricing, 
       contextUsedPct,
       contextRemaining: Math.max(0, maxContext - contextUsed),
       compactionMaxContext,
+      compactionLimitSource,
+      compactionLimitFallbackReason,
       compactionUsedPct,
       compactionRemaining: Math.max(0, compactionMaxContext - contextUsed),
       lastCacheHitRate: currentTurn?.cacheHitRate || 0,
@@ -1019,11 +1450,14 @@ function fmtCostUsd(n) {
 
 function formatMetricsSummaryText(m) {
   const s = m.summary || {};
+  const isEstCompaction = s.compactionLimitSource !== 'rpc';
+  const compLimitLabel = `${isEstCompaction ? '~' : ''}${fmtCompactCount(s.compactionMaxContext)}`;
+  const compSuffix = isEstCompaction ? 'est. compaction limit' : 'compaction limit';
   const lines = [
     `Conversation: ${m.conversationId || 'unknown'} (${m.surface || 'antigravity'} · ${m.rpcConnected ? 'RPC' : 'Transcript'})`,
     `Model: ${m.model} (${s.pricingProfileLabel || s.pricingProfileKey})`,
     `Turns: ${s.turnCount || 0} (Compactions: ${s.checkpointCount || 0})`,
-    `Context: ${fmtCompactCount(s.contextUsed)} / ${fmtCompactCount(s.compactionMaxContext)} (${Number(s.compactionUsedPct || 0).toFixed(1)}% of compaction limit; ${Number(s.contextUsedPct || 0).toFixed(1)}% of ${fmtCompactCount(s.maxContext)} window)`,
+    `Context: ${fmtCompactCount(s.contextUsed)} / ${compLimitLabel} (${Number(s.compactionUsedPct || 0).toFixed(1)}% of ${compSuffix}; ${Number(s.contextUsedPct || 0).toFixed(1)}% of ${fmtCompactCount(s.maxContext)} window)`,
     `Prompt Cache: ${Number(s.lastCacheHitRate || 0).toFixed(1)}% last turn · ${Number(s.sessionCacheHitRate || 0).toFixed(1)}% session avg (saved ${fmtCostUsd(s.savedByCacheUsd)})`,
     `Session Tokens: ${fmtCompactCount(s.sessionTotalTokens)} total (${fmtCompactCount(s.totalInputTokens)} in / ${fmtCompactCount(s.totalOutTokens)} out)`,
     `API List Cost: ${fmtCostUsd(s.totalCostUsd)} (last turn ${fmtCostUsd(s.lastTurnCostUsd)})`,

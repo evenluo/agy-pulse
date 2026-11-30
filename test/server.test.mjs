@@ -49,6 +49,8 @@ describe('Offline UI & HTTP Server', () => {
     assert.ok(HTML_PAGE.includes('window.sidecar'));
     assert.ok(HTML_PAGE.includes('value="gemini_4_neon"'));
     assert.ok(HTML_PAGE.includes('MODEL_PLACEHOLDER_'));
+    assert.ok(HTML_PAGE.includes('id="compSourceBadge"'));
+    assert.ok(HTML_PAGE.includes('compactionLimitSource'));
     const preload = readUi('preload.js');
     assert.ok(preload.includes('theme-change'));
     assert.ok(preload.includes('window.sidecar'));
@@ -70,6 +72,8 @@ describe('Offline UI & HTTP Server', () => {
     assert.equal(typeof json.etag, 'string');
     assert.ok(json.etag.length > 0);
     assert.equal(json.summary.turnCount, 0);
+    assert.equal(json.summary.compactionLimitSource, 'fallback');
+    assert.equal(json.summary.compactionLimitFallbackReason, 'no_rpc');
     assert.deepEqual(json.recentConversations, []);
 
     const unchangedRes = await fetch(`${baseUrl}/api/metrics?etag=${encodeURIComponent(json.etag)}`);

@@ -4,8 +4,11 @@ import { mkdtempSync, mkdirSync, writeFileSync, rmSync } from 'node:fs';
 import { createServer } from 'node:http';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { execFileSync, spawn } from 'node:child_process';
+import { execFile, execFileSync, spawn } from 'node:child_process';
 import { fileURLToPath, pathToFileURL } from 'node:url';
+import { promisify } from 'node:util';
+
+const execFileAsync = promisify(execFile);
 
 import {
   PRICING_PROFILES,
@@ -236,6 +239,13 @@ describe('Transcript Parser & Multi-Model Aggregation', () => {
     assert.equal(parsed.turns[1].interrupted, true);
     assert.equal(parsed.turns[1].e2eTps, 0);
     assert.equal(parsed.turns[1].totalInput, 225000);
+
+    for (const t of parsed.turns) {
+      assert.deepEqual(
+        Object.keys(t).filter((k) => k.startsWith('_')),
+        []
+      );
+    }
   });
 
   it('aggregates dual-track context watermarks and per-model billing in getConversationMetrics', async () => {
@@ -247,6 +257,8 @@ describe('Transcript Parser & Multi-Model Aggregation', () => {
     assert.equal(metrics.summary.contextUsed, 225000);
     assert.equal(metrics.summary.maxContext, 1048576);
     assert.equal(metrics.summary.compactionMaxContext, 256000);
+    assert.equal(metrics.summary.compactionLimitSource, 'fallback');
+    assert.equal(metrics.summary.compactionLimitFallbackReason, 'no_rpc');
     // The 225k turn runs on Claude Sonnet 4.6, which has no long-context tier, and was interrupted.
     assert.equal(metrics.summary.highTierTurnCount, 0);
     assert.equal(metrics.summary.priceTierThreshold, 0);
@@ -974,6 +986,787 @@ describe('Transcript Parser & Multi-Model Aggregation', () => {
       await new Promise((r) => lsServer.close(r));
     }
   });
+
+  it('collapses dual-route Orchestrator placeholders onto the matching backend route via placeholderId', async () => {
+    const convDir = join(
+      tmpRoot,
+      'antigravity',
+      'brain',
+      'conv-orchestrator-dual-route',
+      '.system_generated',
+      'logs'
+    );
+    mkdirSync(convDir, { recursive: true });
+    writeFileSync(
+      join(convDir, 'transcript.jsonl'),
+      [
+        JSON.stringify({
+          step_index: 0,
+          type: 'USER_INPUT',
+          content:
+            '<USER_SETTINGS_CHANGE>\nThe user changed setting `Model Selection` from None to Orchestrator (Carbon).\n</USER_SETTINGS_CHANGE>',
+        }),
+        JSON.stringify({
+          step_index: 1,
+          type: 'PLANNER_RESPONSE',
+          created_at: '2026-11-20T10:00:00Z',
+          model: 'gemini-pro-orchestrator',
+        }),
+        JSON.stringify({
+          step_index: 2,
+          type: 'PLANNER_RESPONSE',
+          created_at: '2026-11-20T10:01:00Z',
+        }),
+        JSON.stringify({
+          step_index: 3,
+          type: 'PLANNER_RESPONSE',
+          created_at: '2026-11-20T10:02:00Z',
+        }),
+        JSON.stringify({
+          step_index: 4,
+          type: 'PLANNER_RESPONSE',
+          created_at: '2026-11-20T10:03:00Z',
+          model: 'gemini-pro-orchestrator',
+        }),
+      ].join('\n') + '\n',
+      'utf-8'
+    );
+
+    const lsServer = createServer((req, res) => {
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(
+        JSON.stringify({
+          generatorMetadata: [
+            {
+              stepIndices: [1],
+              chatModel: {
+                model: 'MODEL_PLACEHOLDER_M667',
+                modelDisplayName: 'Orchestrator (Carbon)',
+                responseModel: 'gemini-pro-orchestrator',
+                usage: { inputTokens: 10000, cacheReadTokens: 40000, outputTokens: 500 },
+              },
+            },
+            {
+              stepIndices: [2],
+              chatModel: {
+                model: 'MODEL_PLACEHOLDER_M400',
+                modelDisplayName: 'Orchestrator (Carbon)',
+                responseModel: 'gemini-flash-worker-agy',
+                usage: { inputTokens: 5000, cacheReadTokens: 20000, outputTokens: 300 },
+              },
+            },
+            {
+              // Empty/in-flight turn with no responseModel; same display name has 2 routes, so must match via M667
+              stepIndices: [3],
+              chatModel: {
+                model: 'MODEL_PLACEHOLDER_M667',
+                modelDisplayName: 'Orchestrator (Carbon)',
+              },
+            },
+            {
+              // RPC only reports placeholder, while matched transcript turn holds s.model = gemini-pro-orchestrator
+              stepIndices: [4],
+              chatModel: {
+                model: 'MODEL_PLACEHOLDER_M667',
+              },
+            },
+          ],
+        })
+      );
+    });
+
+    await new Promise((r) => lsServer.listen(0, '127.0.0.1', r));
+    process.env.ANTIGRAVITY_LS_ADDRESS = `127.0.0.1:${lsServer.address().port}`;
+    process.env.ANTIGRAVITY_CSRF_TOKEN = 'test-csrf-dual-route';
+    try {
+      const metrics = await getConversationMetrics('conv-orchestrator-dual-route', 'auto');
+      assert.equal(metrics.summary.turnCount, 4);
+      assert.equal(metrics.summary.modelCount, 2);
+      assert.equal(metrics.modelStats.length, 2);
+      const proStats = metrics.modelStats.find((m) => m.modelId === 'gemini-pro-orchestrator');
+      const workerStats = metrics.modelStats.find((m) => m.modelId === 'gemini-flash-worker-agy');
+      assert.ok(proStats);
+      assert.ok(workerStats);
+      assert.equal(proStats.model, 'Orchestrator (Carbon)');
+      assert.equal(proStats.turnCount, 3);
+      assert.equal(proStats.pricingProfileKey, 'gemini_4_argon');
+      assert.equal(workerStats.model, 'Orchestrator (Carbon)');
+      assert.equal(workerStats.turnCount, 1);
+      assert.equal(workerStats.pricingProfileKey, 'gemini_4_argon');
+    } finally {
+      delete process.env.ANTIGRAVITY_LS_ADDRESS;
+      delete process.env.ANTIGRAVITY_CSRF_TOKEN;
+      await new Promise((r) => lsServer.close(r));
+    }
+  });
+
+  it('resolves placeholder display names lazily from LS model catalog and preserves activeModel on unresolvable placeholders', async () => {
+    const createRpcTestConv = (id, transcriptLines) => {
+      const dir = join(tmpRoot, 'antigravity', 'brain', id, '.system_generated', 'logs');
+      mkdirSync(dir, { recursive: true });
+      writeFileSync(join(dir, 'transcript.jsonl'), transcriptLines.join('\n') + '\n', 'utf-8');
+    };
+
+    // Case A: placeholder modelDisplayName + GetCommandModelConfigs resolution
+    createRpcTestConv('conv-ls-catalog-cmd', [
+      JSON.stringify({ step_index: 1, type: 'PLANNER_RESPONSE', created_at: '2026-11-20T10:10:00Z' }),
+    ]);
+    const cmdServer = createServer((req, res) => {
+      const url = req.url || '';
+      if (url.endsWith('/GetCascadeTrajectoryGeneratorMetadata')) {
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(
+          JSON.stringify({
+            generatorMetadata: [
+              {
+                stepIndices: [1],
+                chatModel: {
+                  model: 'MODEL_PLACEHOLDER_M667',
+                  modelDisplayName: 'MODEL_PLACEHOLDER_M667',
+                  responseModel: 'gemini-4-hydrogen-tiered-high',
+                  usage: { inputTokens: 10000, cacheReadTokens: 0, outputTokens: 1000 },
+                },
+              },
+            ],
+          })
+        );
+        return;
+      }
+      if (url.endsWith('/GetCommandModelConfigs')) {
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(
+          JSON.stringify({
+            clientModelConfigs: [
+              {
+                label: 'Gemini 4 Hydrogen (High)',
+                modelOrAlias: { model: 'MODEL_PLACEHOLDER_M667' },
+              },
+            ],
+          })
+        );
+        return;
+      }
+      res.writeHead(404);
+      res.end();
+    });
+    await new Promise((r) => cmdServer.listen(0, '127.0.0.1', r));
+    process.env.ANTIGRAVITY_LS_ADDRESS = `127.0.0.1:${cmdServer.address().port}`;
+    process.env.ANTIGRAVITY_CSRF_TOKEN = 'test-csrf-cmd';
+    try {
+      const mA = await getConversationMetrics('conv-ls-catalog-cmd', 'auto');
+      assert.equal(mA.model, 'Gemini 4 Hydrogen (High)');
+      assert.equal(mA.turns[0].model, 'Gemini 4 Hydrogen (High)');
+      assert.equal(mA.turns[0].modelId, 'gemini-4-hydrogen-tiered-high');
+      assert.equal(mA.turns[0].pricingProfileKey, 'gemini_4_hydrogen');
+    } finally {
+      delete process.env.ANTIGRAVITY_LS_ADDRESS;
+      delete process.env.ANTIGRAVITY_CSRF_TOKEN;
+      await new Promise((r) => cmdServer.close(r));
+    }
+
+    // Case B: placeholder-only turn + fallback to GetUserStatus catalog
+    createRpcTestConv('conv-ls-catalog-user-status', [
+      JSON.stringify({ step_index: 1, type: 'PLANNER_RESPONSE', created_at: '2026-11-20T10:15:00Z' }),
+    ]);
+    const userStatusServer = createServer((req, res) => {
+      const url = req.url || '';
+      if (url.endsWith('/GetCascadeTrajectoryGeneratorMetadata')) {
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(
+          JSON.stringify({
+            generatorMetadata: [
+              {
+                stepIndices: [1],
+                chatModel: {
+                  model: 'MODEL_PLACEHOLDER_M667',
+                  usage: {
+                    model: 'MODEL_PLACEHOLDER_M667',
+                    inputTokens: 50000,
+                    cacheReadTokens: 200000,
+                    outputTokens: 10000,
+                  },
+                },
+              },
+            ],
+          })
+        );
+        return;
+      }
+      if (url.endsWith('/GetUserStatus')) {
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(
+          JSON.stringify({
+            userStatus: {
+              cascadeModelConfigData: {
+                clientModelConfigs: [
+                  {
+                    label: 'Gemini 4 Neon (High)',
+                    modelOrAlias: { model: 'MODEL_PLACEHOLDER_M667' },
+                  },
+                ],
+              },
+            },
+          })
+        );
+        return;
+      }
+      res.writeHead(404);
+      res.end();
+    });
+    await new Promise((r) => userStatusServer.listen(0, '127.0.0.1', r));
+    process.env.ANTIGRAVITY_LS_ADDRESS = `127.0.0.1:${userStatusServer.address().port}`;
+    process.env.ANTIGRAVITY_CSRF_TOKEN = 'test-csrf-user-status';
+    try {
+      const mB = await getConversationMetrics('conv-ls-catalog-user-status', 'auto');
+      assert.equal(mB.model, 'Gemini 4 Neon (High)');
+      assert.equal(mB.modelStats[0].model, 'Gemini 4 Neon (High)');
+      assert.equal(mB.modelStats[0].pricingProfileKey, 'gemini_4_neon');
+      assert.ok(Math.abs(mB.modelStats[0].costUsd - 0.33) < 1e-9);
+    } finally {
+      delete process.env.ANTIGRAVITY_LS_ADDRESS;
+      delete process.env.ANTIGRAVITY_CSRF_TOKEN;
+      await new Promise((r) => userStatusServer.close(r));
+    }
+
+    // Case C: unresolvable placeholder does not overwrite activeModel; worker responseModel still prices accurately
+    createRpcTestConv('conv-unresolvable-placeholder', [
+      JSON.stringify({ step_index: 1, type: 'PLANNER_RESPONSE', created_at: '2026-11-20T10:20:00Z' }),
+      JSON.stringify({ step_index: 2, type: 'PLANNER_RESPONSE', created_at: '2026-11-20T10:21:00Z' }),
+      JSON.stringify({ step_index: 3, type: 'PLANNER_RESPONSE', created_at: '2026-11-20T10:22:00Z' }),
+    ]);
+    const emptyCatalogServer = createServer((req, res) => {
+      const url = req.url || '';
+      if (url.endsWith('/GetCascadeTrajectoryGeneratorMetadata')) {
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(
+          JSON.stringify({
+            generatorMetadata: [
+              {
+                stepIndices: [1],
+                chatModel: {
+                  model: 'MODEL_PLACEHOLDER_M667',
+                  modelDisplayName: 'MODEL_PLACEHOLDER_M667',
+                  responseModel: 'gemini-flash-worker-agy',
+                  usage: { inputTokens: 10000, cacheReadTokens: 0, outputTokens: 500 },
+                },
+              },
+              {
+                stepIndices: [2],
+                chatModel: {
+                  model: 'MODEL_PLACEHOLDER_M26',
+                  modelDisplayName: 'Claude Opus 5.5 (Thinking)',
+                  responseModel: 'claude-opus-5-5',
+                  usage: { inputTokens: 10000, cacheReadTokens: 0, outputTokens: 500 },
+                },
+              },
+              {
+                stepIndices: [3],
+                chatModel: {
+                  model: 'MODEL_PLACEHOLDER_M998',
+                },
+              },
+            ],
+          })
+        );
+        return;
+      }
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ clientModelConfigs: [] }));
+    });
+    await new Promise((r) => emptyCatalogServer.listen(0, '127.0.0.1', r));
+    process.env.ANTIGRAVITY_LS_ADDRESS = `127.0.0.1:${emptyCatalogServer.address().port}`;
+    process.env.ANTIGRAVITY_CSRF_TOKEN = 'test-csrf-empty-catalog';
+    try {
+      const mC = await getConversationMetrics('conv-unresolvable-placeholder', 'auto');
+      assert.equal(mC.turns[0].model, 'gemini-flash-worker-agy');
+      assert.equal(mC.turns[0].pricingProfileKey, 'gemini_flash');
+      assert.equal(mC.turns[2].model, 'MODEL_PLACEHOLDER_M998');
+      assert.equal(mC.model, 'Claude Opus 5.5 (Thinking)');
+      assert.equal(mC.turns[0]._placeholderModelId, undefined);
+    } finally {
+      delete process.env.ANTIGRAVITY_LS_ADDRESS;
+      delete process.env.ANTIGRAVITY_CSRF_TOKEN;
+      await new Promise((r) => emptyCatalogServer.close(r));
+    }
+  });
+
+  it('backfills transcript turns that only recorded a MODEL_PLACEHOLDER_* id from subsequent Model Selection fromModel', async () => {
+    const convDir = join(
+      tmpRoot,
+      'antigravity',
+      'brain',
+      'conv-transcript-backfill-placeholder',
+      '.system_generated',
+      'logs'
+    );
+    mkdirSync(convDir, { recursive: true });
+    const tPath = join(convDir, 'transcript.jsonl');
+    writeFileSync(
+      tPath,
+      [
+        JSON.stringify({
+          step_index: 1,
+          type: 'PLANNER_RESPONSE',
+          created_at: '2026-11-20T10:30:00Z',
+          model: 'MODEL_PLACEHOLDER_M667',
+          input_tokens: 10000,
+          cache_read_tokens: 40000,
+          output_tokens: 500,
+        }),
+        JSON.stringify({
+          step_index: 2,
+          type: 'USER_INPUT',
+          content:
+            '<USER_SETTINGS_CHANGE>\nThe user changed setting `Model Selection` from Orchestrator (Carbon) to Claude Opus 5.5 (Thinking). No need to comment.\n</USER_SETTINGS_CHANGE>',
+        }),
+        JSON.stringify({
+          step_index: 3,
+          type: 'PLANNER_RESPONSE',
+          created_at: '2026-11-20T10:31:00Z',
+          input_tokens: 5000,
+          cache_read_tokens: 45000,
+          output_tokens: 600,
+        }),
+      ].join('\n') + '\n',
+      'utf-8'
+    );
+
+    const parsed = parseTranscriptMetrics(tPath);
+    assert.equal(parsed.turns[0].model, 'Orchestrator (Carbon)');
+    assert.equal(parsed.turns[1].model, 'Claude Opus 5.5 (Thinking)');
+
+    const metrics = await getConversationMetrics('conv-transcript-backfill-placeholder', 'auto');
+    assert.equal(metrics.turns[0].model, 'Orchestrator (Carbon)');
+    assert.equal(metrics.turns[0].pricingProfileKey, 'gemini_4_argon');
+    assert.equal(metrics.turns[1].model, 'Claude Opus 5.5 (Thinking)');
+    assert.equal(metrics.turns[1].pricingProfileKey, 'claude_opus_5_5');
+
+    // Also backfill earlier slug turns and when an earlier Model Selection had a placeholder
+    const slugBackfillPath = join(convDir, 'transcript-slug-backfill.jsonl');
+    writeFileSync(
+      slugBackfillPath,
+      [
+        JSON.stringify({
+          step_index: 0,
+          type: 'USER_INPUT',
+          content:
+            '<USER_SETTINGS_CHANGE>\nThe user changed setting `Model Selection` from None to MODEL_PLACEHOLDER_M667.\n</USER_SETTINGS_CHANGE>',
+        }),
+        JSON.stringify({
+          step_index: 1,
+          type: 'PLANNER_RESPONSE',
+          created_at: '2026-11-20T10:32:00Z',
+          model: 'gemini-pro-orchestrator',
+          input_tokens: 10000,
+          cache_read_tokens: 40000,
+          output_tokens: 500,
+        }),
+        JSON.stringify({
+          step_index: 2,
+          type: 'USER_INPUT',
+          content:
+            '<USER_SETTINGS_CHANGE>\nThe user changed setting `Model Selection` from Orchestrator (Carbon) to Claude Opus 5.5 (Thinking). No need to comment.\n</USER_SETTINGS_CHANGE>',
+        }),
+      ].join('\n') + '\n',
+      'utf-8'
+    );
+    const parsedSlug = parseTranscriptMetrics(slugBackfillPath);
+    assert.equal(parsedSlug.turns[0].model, 'Orchestrator (Carbon)');
+  });
+
+  it('tracks compaction limit source, inherits host RPC limits across same model/family turns, and clears internal fields', async () => {
+    const metricsScript = fileURLToPath(new URL('../sidecars/context-monitor/metrics.mjs', import.meta.url));
+    const createRpcTestConv = (id, transcriptLines) => {
+      const dir = join(tmpRoot, 'antigravity', 'brain', id, '.system_generated', 'logs');
+      mkdirSync(dir, { recursive: true });
+      writeFileSync(join(dir, 'transcript.jsonl'), transcriptLines.join('\n') + '\n', 'utf-8');
+    };
+
+    const withLsServer = async (generatorMetadata, fn) => {
+      const lsServer = createServer((req, res) => {
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ generatorMetadata }));
+      });
+      await new Promise((r) => lsServer.listen(0, '127.0.0.1', r));
+      process.env.ANTIGRAVITY_LS_ADDRESS = `127.0.0.1:${lsServer.address().port}`;
+      process.env.ANTIGRAVITY_CSRF_TOKEN = 'test-csrf-compaction';
+      try {
+        return await fn();
+      } finally {
+        delete process.env.ANTIGRAVITY_LS_ADDRESS;
+        delete process.env.ANTIGRAVITY_CSRF_TOKEN;
+        await new Promise((r) => lsServer.close(r));
+      }
+    };
+
+    // 1. Host returns 512k on Turn 1, omits on Turn 2, Turn 3 is unmatched transcript tail on same model
+    createRpcTestConv('conv-comp-inherit-same-model', [
+      JSON.stringify({ step_index: 1, type: 'PLANNER_RESPONSE', created_at: '2026-11-30T10:00:00Z' }),
+      JSON.stringify({ step_index: 2, type: 'PLANNER_RESPONSE', created_at: '2026-11-30T10:01:00Z' }),
+      JSON.stringify({
+        step_index: 3,
+        type: 'PLANNER_RESPONSE',
+        created_at: '2026-11-30T10:02:00Z',
+        input_tokens: 10000,
+        cache_read_tokens: 110000,
+        output_tokens: 400,
+      }),
+    ]);
+    await withLsServer(
+      [
+        {
+          stepIndices: [1],
+          chatModel: {
+            modelDisplayName: 'Gemini 4 Neon (High)',
+            chatStartMetadata: { contextWindowMetadata: { maxContextTokens: 512000 } },
+            usage: { inputTokens: 20000, cacheReadTokens: 80000, outputTokens: 500 },
+          },
+        },
+        {
+          stepIndices: [2],
+          chatModel: {
+            modelDisplayName: 'Gemini 4 Neon (High)',
+            usage: { inputTokens: 10000, cacheReadTokens: 100000, outputTokens: 500 },
+          },
+        },
+      ],
+      async () => {
+        const m = await getConversationMetrics('conv-comp-inherit-same-model', 'auto');
+        assert.equal(m.summary.compactionMaxContext, 512000);
+        assert.equal(m.summary.compactionLimitSource, 'rpc');
+        assert.equal(m.summary.compactionLimitFallbackReason, '');
+        assert.equal(m.turns[1].compactionMaxContext, 512000);
+        assert.equal(m.turns[1].compactionLimitSource, 'rpc');
+        assert.equal(m.turns[2].compactionMaxContext, 512000);
+        assert.equal(m.turns[2].compactionLimitSource, 'rpc');
+        for (const t of m.turns) {
+          assert.equal('_hostCompactionMaxContext' in t, false);
+        }
+      }
+    );
+
+    // 2. In-flight RPC turn (contextUsed === 0) carries maxContextTokens: 512000 after transcript turn
+    createRpcTestConv('conv-comp-inflight', [
+      JSON.stringify({
+        step_index: 0,
+        type: 'USER_INPUT',
+        content:
+          '<USER_SETTINGS_CHANGE>\nThe user changed setting `Model Selection` from None to Gemini 4 Neon (High).\n</USER_SETTINGS_CHANGE>',
+      }),
+      JSON.stringify({
+        step_index: 1,
+        type: 'PLANNER_RESPONSE',
+        created_at: '2026-11-30T10:10:00Z',
+        input_tokens: 20000,
+        cache_read_tokens: 80000,
+        output_tokens: 500,
+      }),
+      JSON.stringify({ step_index: 2, type: 'PLANNER_RESPONSE', created_at: '2026-11-30T10:11:00Z' }),
+    ]);
+    await withLsServer(
+      [
+        {
+          stepIndices: [2],
+          chatModel: {
+            modelDisplayName: 'Gemini 4 Neon (High)',
+            chatStartMetadata: { contextWindowMetadata: { maxContextTokens: 512000 } },
+          },
+        },
+      ],
+      async () => {
+        const m = await getConversationMetrics('conv-comp-inflight', 'auto');
+        assert.equal(m.summary.contextUsed, 100000);
+        assert.equal(m.summary.compactionMaxContext, 512000);
+        assert.equal(m.summary.compactionLimitSource, 'rpc');
+        assert.equal(m.summary.compactionLimitFallbackReason, '');
+      }
+    );
+
+    // 3. Orchestrator planner (Neon, 512k) followed by worker (Hydrogen, no limit) inherits 512k within Gemini 4 family
+    createRpcTestConv('conv-comp-family-inherit', [
+      JSON.stringify({ step_index: 1, type: 'PLANNER_RESPONSE', created_at: '2026-11-30T10:20:00Z' }),
+      JSON.stringify({ step_index: 2, type: 'PLANNER_RESPONSE', created_at: '2026-11-30T10:21:00Z' }),
+    ]);
+    await withLsServer(
+      [
+        {
+          stepIndices: [1],
+          chatModel: {
+            modelDisplayName: 'Orchestrator (Neon)',
+            responseModel: 'gemini-pro-orchestrator-neon',
+            chatStartMetadata: { contextWindowMetadata: { maxContextTokens: 512000 } },
+            usage: { inputTokens: 10000, cacheReadTokens: 40000, outputTokens: 500 },
+          },
+        },
+        {
+          stepIndices: [2],
+          chatModel: {
+            modelDisplayName: 'Gemini 4 Hydrogen (Orchestrator)',
+            responseModel: 'gemini-flash-worker-agy',
+            usage: { inputTokens: 10000, cacheReadTokens: 50000, outputTokens: 300 },
+          },
+        },
+      ],
+      async () => {
+        const m = await getConversationMetrics('conv-comp-family-inherit', 'auto');
+        assert.equal(m.summary.compactionMaxContext, 512000);
+        assert.equal(m.summary.compactionLimitSource, 'rpc');
+        assert.equal(m.summary.compactionLimitFallbackReason, '');
+      }
+    );
+
+    // 4. Cross-family switch (Gemini 4 Argon 512k -> Claude Sonnet 4.6 without limit) falls back to 256k
+    createRpcTestConv('conv-comp-cross-family', [
+      JSON.stringify({ step_index: 1, type: 'PLANNER_RESPONSE', created_at: '2026-11-30T10:30:00Z' }),
+      JSON.stringify({ step_index: 2, type: 'PLANNER_RESPONSE', created_at: '2026-11-30T10:31:00Z' }),
+    ]);
+    await withLsServer(
+      [
+        {
+          stepIndices: [1],
+          chatModel: {
+            modelDisplayName: 'Gemini 4 Argon (High)',
+            chatStartMetadata: { contextWindowMetadata: { maxContextTokens: 512000 } },
+            usage: { inputTokens: 10000, cacheReadTokens: 40000, outputTokens: 500 },
+          },
+        },
+        {
+          stepIndices: [2],
+          chatModel: {
+            modelDisplayName: 'Claude Sonnet 4.6',
+            usage: { inputTokens: 10000, cacheReadTokens: 60000, outputTokens: 400 },
+          },
+        },
+      ],
+      async () => {
+        const m = await getConversationMetrics('conv-comp-cross-family', 'auto');
+        assert.equal(m.summary.compactionMaxContext, 256000);
+        assert.equal(m.summary.compactionLimitSource, 'fallback');
+        assert.equal(m.summary.compactionLimitFallbackReason, 'missing_rpc_limit');
+      }
+    );
+
+    // 5. Host lowers limit from 512k on Turn 1 to 256k on Turn 2 -> keeps explicit 256k from RPC and CLI has no '~'/'est.'
+    createRpcTestConv('conv-comp-explicit-256k', [
+      JSON.stringify({ step_index: 1, type: 'PLANNER_RESPONSE', created_at: '2026-11-30T10:40:00Z' }),
+      JSON.stringify({ step_index: 2, type: 'PLANNER_RESPONSE', created_at: '2026-11-30T10:41:00Z' }),
+    ]);
+    await withLsServer(
+      [
+        {
+          stepIndices: [1],
+          chatModel: {
+            modelDisplayName: 'Gemini 4 Neon (High)',
+            chatStartMetadata: { contextWindowMetadata: { maxContextTokens: 512000 } },
+            usage: { inputTokens: 10000, cacheReadTokens: 40000, outputTokens: 500 },
+          },
+        },
+        {
+          stepIndices: [2],
+          chatModel: {
+            modelDisplayName: 'Gemini 4 Neon (High)',
+            chatStartMetadata: { contextWindowMetadata: { maxContextTokens: 256000 } },
+            usage: { inputTokens: 10000, cacheReadTokens: 60000, outputTokens: 500 },
+          },
+        },
+      ],
+      async () => {
+        const m = await getConversationMetrics('conv-comp-explicit-256k', 'auto');
+        assert.equal(m.summary.compactionMaxContext, 256000);
+        assert.equal(m.summary.compactionLimitSource, 'rpc');
+        assert.equal(m.summary.compactionLimitFallbackReason, '');
+
+        const { stdout: textOut } = await execFileAsync(
+          process.execPath,
+          [metricsScript, '--conversation', 'conv-comp-explicit-256k'],
+          { encoding: 'utf-8' }
+        );
+        assert.match(textOut, /70\.0k \/ 256\.0k \([^)]+ of compaction limit;/);
+        assert.doesNotMatch(textOut, /~256\.0k|est\. compaction limit/);
+      }
+    );
+
+    // 6 & 7. RPC connected with no maxContextTokens reported + etag sensitivity to compaction limit/source
+    createRpcTestConv('conv-comp-missing-and-etag', [
+      JSON.stringify({ step_index: 1, type: 'PLANNER_RESPONSE', created_at: '2026-11-30T10:50:00Z' }),
+    ]);
+    const etagMissing = await withLsServer(
+      [
+        {
+          stepIndices: [1],
+          chatModel: {
+            modelDisplayName: 'Gemini 4 Neon (High)',
+            usage: { inputTokens: 10000, cacheReadTokens: 40000, outputTokens: 500 },
+          },
+        },
+      ],
+      async () => {
+        const m = await getConversationMetrics('conv-comp-missing-and-etag', 'auto');
+        assert.equal(m.summary.compactionMaxContext, 256000);
+        assert.equal(m.summary.compactionLimitSource, 'fallback');
+        assert.equal(m.summary.compactionLimitFallbackReason, 'missing_rpc_limit');
+        return m.etag;
+      }
+    );
+    const etagRpc256 = await withLsServer(
+      [
+        {
+          stepIndices: [1],
+          chatModel: {
+            modelDisplayName: 'Gemini 4 Neon (High)',
+            chatStartMetadata: { contextWindowMetadata: { maxContextTokens: 256000 } },
+            usage: { inputTokens: 10000, cacheReadTokens: 40000, outputTokens: 500 },
+          },
+        },
+      ],
+      async () => {
+        const m = await getConversationMetrics('conv-comp-missing-and-etag', 'auto');
+        assert.equal(m.summary.compactionLimitSource, 'rpc');
+        return m.etag;
+      }
+    );
+    const etagRpc512 = await withLsServer(
+      [
+        {
+          stepIndices: [1],
+          chatModel: {
+            modelDisplayName: 'Gemini 4 Neon (High)',
+            chatStartMetadata: { contextWindowMetadata: { maxContextTokens: 512000 } },
+            usage: { inputTokens: 10000, cacheReadTokens: 40000, outputTokens: 500 },
+          },
+        },
+      ],
+      async () => {
+        const m = await getConversationMetrics('conv-comp-missing-and-etag', 'auto');
+        assert.equal(m.summary.compactionMaxContext, 512000);
+        return m.etag;
+      }
+    );
+    assert.notEqual(etagMissing, etagRpc256);
+    assert.notEqual(etagRpc256, etagRpc512);
+
+    // 8. Manual pricing override does NOT break cross-family compaction isolation
+    await withLsServer(
+      [
+        {
+          stepIndices: [1],
+          chatModel: {
+            modelDisplayName: 'Gemini 4 Argon (High)',
+            chatStartMetadata: { contextWindowMetadata: { maxContextTokens: 512000 } },
+            usage: { inputTokens: 10000, cacheReadTokens: 40000, outputTokens: 500 },
+          },
+        },
+        {
+          stepIndices: [2],
+          chatModel: {
+            modelDisplayName: 'Claude Sonnet 4.6',
+            usage: { inputTokens: 10000, cacheReadTokens: 60000, outputTokens: 400 },
+          },
+        },
+      ],
+      async () => {
+        const m = await getConversationMetrics('conv-comp-cross-family', 'gemini_4_neon');
+        assert.equal(m.summary.compactionMaxContext, 256000);
+        assert.equal(m.summary.compactionLimitSource, 'fallback');
+        assert.equal(m.summary.compactionLimitFallbackReason, 'missing_rpc_limit');
+      }
+    );
+
+    // 9. Unknown placeholder model does NOT inherit gemini_3 compaction limit
+    createRpcTestConv('conv-comp-placeholder-no-inherit', [
+      JSON.stringify({ step_index: 1, type: 'PLANNER_RESPONSE', created_at: '2026-11-30T10:55:00Z' }),
+      JSON.stringify({ step_index: 2, type: 'PLANNER_RESPONSE', created_at: '2026-11-30T10:56:00Z' }),
+    ]);
+    await withLsServer(
+      [
+        {
+          stepIndices: [1],
+          chatModel: {
+            modelDisplayName: 'Gemini 3.8 Flash',
+            chatStartMetadata: { contextWindowMetadata: { maxContextTokens: 512000 } },
+            usage: { inputTokens: 10000, cacheReadTokens: 40000, outputTokens: 500 },
+          },
+        },
+        {
+          stepIndices: [2],
+          chatModel: {
+            model: 'MODEL_PLACEHOLDER_M998',
+            usage: { inputTokens: 10000, cacheReadTokens: 60000, outputTokens: 400 },
+          },
+        },
+      ],
+      async () => {
+        const m = await getConversationMetrics('conv-comp-placeholder-no-inherit', 'auto');
+        assert.equal(m.summary.compactionMaxContext, 256000);
+        assert.equal(m.summary.compactionLimitSource, 'fallback');
+        assert.equal(m.summary.compactionLimitFallbackReason, 'missing_rpc_limit');
+      }
+    );
+
+    // 10. Newer in-flight RPC turn (contextUsed === 0) overrides prior host limit on same model
+    createRpcTestConv('conv-comp-inflight-override', [
+      JSON.stringify({ step_index: 1, type: 'PLANNER_RESPONSE', created_at: '2026-11-30T11:00:00Z' }),
+      JSON.stringify({ step_index: 2, type: 'PLANNER_RESPONSE', created_at: '2026-11-30T11:01:00Z' }),
+    ]);
+    await withLsServer(
+      [
+        {
+          stepIndices: [1],
+          chatModel: {
+            modelDisplayName: 'Gemini 4 Neon (High)',
+            chatStartMetadata: { contextWindowMetadata: { maxContextTokens: 512000 } },
+            usage: { inputTokens: 20000, cacheReadTokens: 80000, outputTokens: 500 },
+          },
+        },
+        {
+          stepIndices: [2],
+          chatModel: {
+            modelDisplayName: 'Gemini 4 Neon (High)',
+            chatStartMetadata: { contextWindowMetadata: { maxContextTokens: 256000 } },
+          },
+        },
+      ],
+      async () => {
+        const m = await getConversationMetrics('conv-comp-inflight-override', 'auto');
+        assert.equal(m.summary.contextUsed, 100000);
+        assert.equal(m.summary.compactionMaxContext, 256000);
+        assert.equal(m.summary.compactionLimitSource, 'rpc');
+        assert.equal(m.summary.compactionLimitFallbackReason, '');
+      }
+    );
+
+    // 11. Placeholder-only turn merges with slug-only turn when catalog is empty
+    createRpcTestConv('conv-placeholder-slug-merge', [
+      JSON.stringify({ step_index: 1, type: 'PLANNER_RESPONSE', created_at: '2026-11-30T11:05:00Z' }),
+      JSON.stringify({ step_index: 2, type: 'PLANNER_RESPONSE', created_at: '2026-11-30T11:06:00Z' }),
+    ]);
+    await withLsServer(
+      [
+        {
+          stepIndices: [1],
+          chatModel: {
+            model: 'MODEL_PLACEHOLDER_M667',
+            responseModel: 'gemini-flash-worker-agy',
+            usage: { inputTokens: 10000, cacheReadTokens: 20000, outputTokens: 300 },
+          },
+        },
+        {
+          stepIndices: [2],
+          chatModel: {
+            model: 'MODEL_PLACEHOLDER_M667',
+            usage: { inputTokens: 10000, cacheReadTokens: 30000, outputTokens: 400 },
+          },
+        },
+      ],
+      async () => {
+        const m = await getConversationMetrics('conv-placeholder-slug-merge', 'auto');
+        assert.equal(m.modelStats.length, 1);
+        assert.equal(m.modelStats[0].model, 'gemini-flash-worker-agy');
+        assert.equal(m.modelStats[0].modelId, 'gemini-flash-worker-agy');
+        assert.equal(m.modelStats[0].turnCount, 2);
+      }
+    );
+  });
 });
 
 describe('CLI StatusLine Renderer (statusline.mjs)', () => {
@@ -1003,6 +1796,10 @@ describe('CLI StatusLine Renderer (statusline.mjs)', () => {
     assert.deepEqual(splitModelAndEffort('Gemini 4 Neon (Extra High)'), {
       model: 'Gemini 4 Neon',
       effort: 'Extra High',
+    });
+    assert.deepEqual(splitModelAndEffort('MODEL_PLACEHOLDER_M667'), {
+      model: 'Model M667',
+      effort: '',
     });
   });
 
@@ -1247,6 +2044,7 @@ describe('CLI StatusLine Renderer (statusline.mjs)', () => {
         encoding: 'utf-8',
       });
       assert.match(textOut, /Turns: 2/);
+      assert.match(textOut, /~256\.0k \(.+ of est\. compaction limit/);
       assert.match(textOut, /Prompt Cache: 80\.0% last turn/);
 
       const jsonOut = JSON.parse(
@@ -1311,6 +2109,86 @@ describe('CLI StatusLine Renderer (statusline.mjs)', () => {
       const plain = stripAnsi(out);
       assert.match(plain, /Turns: 2 \(Compact: 0\)/);
       assert.match(plain, /Avg\(2m\): ~90 tok\/s$/);
+    } finally {
+      rmSync(tmp, { recursive: true, force: true });
+    }
+  });
+
+  it('skips MODEL_PLACEHOLDER_* ids in statusline when a readable model name is available and formats placeholder fallback', async () => {
+    const tmp = mkdtempSync(join(tmpdir(), 'agy-statusline-placeholder-'));
+    try {
+      const settingsPath = join(tmp, 'settings.json');
+      writeFileSync(settingsPath, JSON.stringify({ model: 'Orchestrator (Neon)' }));
+
+      const withSettings = await formatStatusLine(
+        {
+          model: { id: 'MODEL_PLACEHOLDER_M667' },
+          context_window: {
+            current_usage: { input_tokens: 1000, cache_read_input_tokens: 3000, output_tokens: 100 },
+            context_window_size: 1048576,
+          },
+        },
+        { settingsPath, cwd: tmp }
+      );
+      assert.match(stripAnsi(withSettings), /^Orchestrator \(Neon\) │ Turns: 0/);
+
+      const tPath = join(tmp, 'transcript.jsonl');
+      writeFileSync(
+        tPath,
+        JSON.stringify({
+          step_index: 0,
+          type: 'USER_INPUT',
+          content:
+            '<USER_SETTINGS_CHANGE>\nThe user changed setting `Model Selection` from None to Gemini 4 Carbon (High).\n</USER_SETTINGS_CHANGE>',
+        }) +
+          '\n' +
+          JSON.stringify({
+            step_index: 1,
+            type: 'PLANNER_RESPONSE',
+            created_at: '2026-11-20T10:40:00Z',
+            input_tokens: 1000,
+            cache_read_tokens: 3000,
+            output_tokens: 100,
+          }) +
+          '\n'
+      );
+      const withTranscript = await formatStatusLine(
+        {
+          conversation_id: 'conv-statusline-placeholder',
+          transcript_path: pathToFileURL(tPath).href,
+          model: { display_name: 'MODEL_PLACEHOLDER_M667', id: 'MODEL_PLACEHOLDER_M667' },
+        },
+        { settingsPath: join(tmp, 'missing-settings.json'), cwd: tmp }
+      );
+      assert.match(stripAnsi(withTranscript), /^Gemini 4 Carbon \[High\] │ Turns: 1/);
+
+      const fallbackOnly = await formatStatusLine(
+        { model: { id: 'MODEL_PLACEHOLDER_M667' } },
+        { settingsPath: join(tmp, 'missing-settings.json'), cwd: tmp }
+      );
+      assert.match(stripAnsi(fallbackOnly), /^Model M667 │ Turns: 0/);
+
+      const tModelless = join(tmp, 'transcript-modelless.jsonl');
+      writeFileSync(
+        tModelless,
+        JSON.stringify({
+          step_index: 1,
+          type: 'PLANNER_RESPONSE',
+          created_at: '2026-11-20T10:45:00Z',
+          input_tokens: 1000,
+          cache_read_tokens: 3000,
+          output_tokens: 100,
+        }) + '\n'
+      );
+      const withModellessTranscript = await formatStatusLine(
+        {
+          conversation_id: 'conv-statusline-modelless',
+          transcript_path: pathToFileURL(tModelless).href,
+          model: { id: 'MODEL_PLACEHOLDER_M667' },
+        },
+        { settingsPath: join(tmp, 'missing-settings.json'), cwd: tmp }
+      );
+      assert.match(stripAnsi(withModellessTranscript), /^Model M667 │ Turns: 1/);
     } finally {
       rmSync(tmp, { recursive: true, force: true });
     }

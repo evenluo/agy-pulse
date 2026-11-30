@@ -74,7 +74,7 @@ When both are available, RPC values win and the transcript fills gaps.
 | Metric | Definition |
 | :--- | :--- |
 | Context used | Input tokens of the latest turn (cached + uncached + cache writes). |
-| Auto-compaction limit | Context used ÷ compaction limit (RPC value, else 256,000). Green below 60%, amber to 85%, red above. The 200k tick marks where long-context prices start; it shows only when the current model has such a tier (Gemini 3.1 Pro, Gemini 2.5 Pro). |
+| Auto-compaction limit | Context used ÷ compaction limit (RPC value, carrying forward the latest host-reported limit within the same model or family across turns that omit it, else 256,000). When falling back to 256,000 (Transcript mode or missing `maxContextTokens`), the panel marks it `Est.` (and the CLI summary uses `~`) with the reason on hover. Green below 60%, amber to 85%, red above. The 200k tick marks where long-context prices start; it shows only when the current model has such a tier (Gemini 3.1 Pro, Gemini 2.5 Pro). |
 | Model window | Context used ÷ 1,048,576 tokens, the model's full window. |
 | Cache hit rate | Cached input ÷ total input, for the latest turn and for the session. |
 | E2E TPS | Output tokens ÷ (TTFT + streaming time). This is the speed you perceive. |
