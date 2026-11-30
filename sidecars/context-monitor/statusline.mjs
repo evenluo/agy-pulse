@@ -7,7 +7,12 @@ import { existsSync, readFileSync, realpathSync, statSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { dirname, isAbsolute, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { getConversationMetrics } from './metrics.mjs';
+import {
+  firstConcreteModelName,
+  firstNonEmptyModelName,
+  getConversationMetrics,
+  isOpaquePlaceholderModelId,
+} from './metrics.mjs';
 
 export function fmtCompact(n) {
   const v = Number(n || 0);
@@ -31,6 +36,10 @@ export function splitModelAndEffort(rawModel, explicitEffort = '') {
       s = s.slice(0, m.index).trim();
       if (!effort) effort = inParens;
     }
+  }
+  const pm = s.match(/^MODEL_PLACEHOLDER_(.+)$/i);
+  if (pm) {
+    s = `Model ${pm[1]}`;
   }
   return { model: s || 'Gemini', effort };
 }
@@ -147,14 +156,16 @@ export async function formatStatusLine(data, options = {}) {
   let stdinModel = '';
   let stdinEffort = '';
   if (modelInfo && typeof modelInfo === 'object' && !Array.isArray(modelInfo)) {
-    stdinModel = String(modelInfo.display_name || modelInfo.id || '').trim();
+    stdinModel =
+      firstConcreteModelName(modelInfo.display_name, modelInfo.id) ||
+      firstNonEmptyModelName(modelInfo.display_name, modelInfo.id);
     stdinEffort = String(modelInfo.effort || '').trim();
   } else if (typeof modelInfo === 'string') {
     stdinModel = modelInfo.trim();
   }
 
   const settingsModel = readSettingsModel(options.settingsPath);
-  const fallbackModel = stdinModel || settingsModel || 'Gemini 3.1 Pro (High)';
+  const fallbackModel = firstConcreteModelName(stdinModel, settingsModel) || 'Gemini 3.1 Pro (High)';
 
   let metrics = options.metrics || null;
   if (!metrics) {
@@ -171,12 +182,14 @@ export async function formatStatusLine(data, options = {}) {
   }
 
   const transcriptModel = metrics?.detectedModel || '';
-  const rawModelStr = stdinModel || transcriptModel || settingsModel || metrics?.model || 'Gemini';
+  const rawModelStr =
+    firstConcreteModelName(stdinModel, transcriptModel, settingsModel) ||
+    firstNonEmptyModelName(stdinModel, transcriptModel, settingsModel, 'Gemini');
   let { model: modelLabel, effort: effortLabel } = splitModelAndEffort(rawModelStr, stdinEffort);
 
   if (!effortLabel) {
     for (const candidate of [transcriptModel, settingsModel]) {
-      if (!candidate) continue;
+      if (!candidate || isOpaquePlaceholderModelId(candidate)) continue;
       const parsed = splitModelAndEffort(candidate);
       if (parsed.effort && parsed.model.toLowerCase() === modelLabel.toLowerCase()) {
         effortLabel = parsed.effort;

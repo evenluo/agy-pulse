@@ -89,7 +89,7 @@
     }
     table.no-ttft .col-ttft { display: none; }
     /* Badges filled by renderData stay hidden until they have text. */
-    #ctxStatusBadge:empty, #turnCountBadge:empty, #pricingModelTag:empty { display: none; }
+    #ctxStatusBadge:empty, #turnCountBadge:empty, #pricingModelTag:empty, #compSourceBadge:empty { display: none; }
     .items-center { align-items: center; }
     .items-baseline { align-items: baseline; }
     .justify-between { justify-content: space-between; }
@@ -243,7 +243,10 @@
 
     <div class="space-y-1">
       <div class="flex flex-wrap items-baseline justify-between gap-1">
-        <span class="muted" data-i18n="compBarTitle">自动压缩阈值</span>
+        <div class="flex items-center gap-1.5">
+          <span class="muted" data-i18n="compBarTitle">自动压缩阈值</span>
+          <span id="compSourceBadge" class="px-1.5 py-0.5 rounded bg-amber-500/15 text-amber-400 border border-amber-500/30 text-[10px]"></span>
+        </div>
         <span id="ctxRemain" class="text-sm font-bold tabular-nums text-emerald-400"></span>
       </div>
       <div class="relative w-full h-3 rounded-full bg-slate-500/20 overflow-hidden">
@@ -408,7 +411,12 @@
         statusWarn: "🟡 接近自动压缩",
         statusDanger: "🔴 即将自动压缩",
         compBarTitle: "自动压缩阈值",
+        compEstBadge: "估算",
+        compEstNoRpcTitle: "当前为 Transcript 模式（未连上 RPC），按默认 256k 估算；实际压缩阈值以宿主为准",
+        compEstMissingRpcTitle: "RPC 未返回压缩上限（maxContextTokens），按默认 256k 估算；实际阈值以宿主为准",
+        compRpcTitle: "宿主 RPC 提供的自动压缩阈值",
         compLeft: "还剩 {n}",
+        compLeftEst: "约剩 {n}",
         tick200k: "▲ 200k 长上下文计价线",
         tick200kTitle: "超过 200k 输入后按长上下文价格计费",
         tickCompTitle: "自动压缩阈值",
@@ -487,7 +495,12 @@
         statusWarn: "🟡 Nearing auto-compaction",
         statusDanger: "🔴 Auto-compaction soon",
         compBarTitle: "Auto-compaction limit",
+        compEstBadge: "Est.",
+        compEstNoRpcTitle: "Transcript mode (RPC unavailable); using default 256k estimate. Actual limit depends on host.",
+        compEstMissingRpcTitle: "RPC did not report maxContextTokens; using default 256k estimate. Actual limit depends on host.",
+        compRpcTitle: "Auto-compaction limit reported by host RPC",
         compLeft: "{n} left",
+        compLeftEst: "~{n} left",
         tick200k: "▲ 200k long-context price",
         tick200kTitle: "Input above 200k is billed at the long-context price",
         tickCompTitle: "Auto-compaction threshold",
@@ -660,9 +673,16 @@
       });
     }
     const EFFORT_TAIL_RE = /\s*\((?:minimal|low|medium|med|high|max|xhigh|extra(?:\s+high)?|thinking|fast|standard|none|auto)\)\s*$/i;
+    const PLACEHOLDER_MODEL_RE = /^MODEL_PLACEHOLDER_(.+)$/i;
+    function formatDisplayModel(m) {
+      const s = String(m || "Gemini").trim();
+      const pm = s.match(PLACEHOLDER_MODEL_RE);
+      return pm ? ("Model " + pm[1]) : s;
+    }
     function shortModel(m) {
       const s = String(m || "Gemini").trim().replace(/^models\//, "");
-      return s.replace(EFFORT_TAIL_RE, "").trim() || s;
+      const base = s.replace(EFFORT_TAIL_RE, "").trim() || s;
+      return formatDisplayModel(base);
     }
 
     function renderChart(turns) {
@@ -726,7 +746,8 @@
         return "<div><span class=\"muted\">" + label + " </span>" + value + "</div>";
       };
       container.innerHTML = models.map(function(m) {
-        const showRawId = m.modelId && m.modelId !== m.model && !/^MODEL_PLACEHOLDER_/i.test(m.modelId);
+        const showRawId = m.modelId && m.modelId !== m.model && !PLACEHOLDER_MODEL_RE.test(m.modelId);
+        const displayName = formatDisplayModel(m.model);
         const hiTag = m.highTierTurnCount > 0
           ? ("<span class=\"px-1.5 py-0.5 rounded bg-amber-500/15 text-amber-400 text-[10px]\" title=\"" + esc(tr("highTierTitle")) + "\">" + tr("highTierTurns", { n: m.highTierTurnCount }) + "</span>")
           : "";
@@ -735,7 +756,7 @@
         return "<div class=\"subcard space-y-1.5\">" +
           "<div class=\"flex flex-wrap items-center justify-between gap-1\">" +
             "<div class=\"flex flex-wrap items-center gap-1.5\">" +
-              "<span class=\"font-semibold text-xs\">" + esc(m.model) + "</span>" +
+              "<span class=\"font-semibold text-xs\" title=\"" + esc(m.model) + "\">" + esc(displayName) + "</span>" +
               (showRawId ? ("<code class=\"px-1 py-0.5 rounded bg-slate-500/20 muted text-[10px]\">" + esc(m.modelId) + "</code>") : "") +
               "<span class=\"px-1.5 py-0.5 rounded bg-violet-500/15 text-violet-300 text-[10px]\" title=\"" + esc(m.pricingProfileFullLabel) + "\">" + tr("priceAs", { p: esc(m.pricingProfileLabel) }) + "</span>" +
               hiTag +
@@ -775,7 +796,7 @@
       }
 
       const modelBadge = document.getElementById("modelBadge");
-      modelBadge.textContent = data.model || "Gemini";
+      modelBadge.textContent = formatDisplayModel(data.model || "Gemini");
       modelBadge.title = data.model || "";
       const srcBadge = document.getElementById("sourceBadge");
       srcBadge.textContent = data.rpcConnected ? "RPC" : "Transcript";
@@ -785,8 +806,16 @@
 
       const maxPhys = Number(s.maxContext || 1048576);
       const compLimit = Number(s.compactionMaxContext || 256000);
+      const isEstCompaction = s.compactionLimitSource !== "rpc";
+      const compTooltip = isEstCompaction
+        ? tr(s.compactionLimitFallbackReason === "missing_rpc_limit" ? "compEstMissingRpcTitle" : "compEstNoRpcTitle")
+        : tr("compRpcTitle");
       const pct = Number(s.contextUsedPct || 0);
       const compPct = Number(s.compactionUsedPct || 0);
+
+      const compSourceBadge = document.getElementById("compSourceBadge");
+      compSourceBadge.textContent = isEstCompaction ? tr("compEstBadge") : "";
+      compSourceBadge.title = isEstCompaction ? compTooltip : "";
 
       document.getElementById("ctxTokens").textContent =
         fmtCompact(maxPhys) + " · " + pct.toFixed(1) + "%";
@@ -796,7 +825,9 @@
       const tick200kPhys = document.getElementById("tick200kPhys");
       tick200kPhys.style.left = Math.min(100, (tierAt / maxPhys) * 100).toFixed(2) + "%";
       tick200kPhys.style.display = tierAt > 0 ? "" : "none";
-      document.getElementById("tick256kPhys").style.left = Math.min(100, (compLimit / maxPhys) * 100).toFixed(2) + "%";
+      const tick256kPhys = document.getElementById("tick256kPhys");
+      tick256kPhys.style.left = Math.min(100, (compLimit / maxPhys) * 100).toFixed(2) + "%";
+      tick256kPhys.title = compTooltip;
       const tick200kComp = document.getElementById("tick200kComp");
       tick200kComp.style.left = Math.min(100, (tierAt / compLimit) * 100).toFixed(2) + "%";
       tick200kComp.style.display = tierAt > 0 && tierAt < compLimit ? "" : "none";
@@ -808,11 +839,12 @@
       ctxBar.className = "h-full transition-all duration-300 bg-" + level + "-500";
       const ctxRemainEl = document.getElementById("ctxRemain");
       ctxRemainEl.className = "text-sm font-bold tabular-nums text-" + level + "-400";
-      ctxRemainEl.textContent = fmtCompact(s.contextUsed) + " / " + fmtCompact(compLimit) + " · " + compPct.toFixed(1) + "%";
+      ctxRemainEl.textContent = fmtCompact(s.contextUsed) + " / " + (isEstCompaction ? "~" : "") + fmtCompact(compLimit) + " · " + compPct.toFixed(1) + "%";
+      ctxRemainEl.title = compTooltip;
       const statusBadge = document.getElementById("ctxStatusBadge");
       statusBadge.className = "px-2 py-0.5 rounded text-[11px] font-medium bg-" + level + "-500/15 text-" + level + "-400 border border-" + level + "-500/30";
       statusBadge.textContent = tr(level === "rose" ? "statusDanger" : level === "amber" ? "statusWarn" : "statusSafe");
-      document.getElementById("ctxCompRemain").textContent = tr("compLeft", { n: fmtCompact(s.compactionRemaining) });
+      document.getElementById("ctxCompRemain").textContent = tr(isEstCompaction ? "compLeftEst" : "compLeft", { n: fmtCompact(s.compactionRemaining) });
       const cpCount = Number(s.checkpointCount || 0);
       document.getElementById("turnCountBadge").textContent =
         tr("turnCount", { n: s.turnCount || 0 }) + (cpCount > 0 ? tr("compactedCount", { n: cpCount }) : "");
@@ -920,7 +952,8 @@
           ? (t.e2eTps.toFixed(1) + (t.decodeTps > 0 ? " <span class=\"muted\">(" + t.decodeTps.toFixed(0) + ")</span>" : ""))
           : (t.decodeTps > 0 ? t.decodeTps.toFixed(1) : "-");
         const costCell = fmtUsd(t.costUsd || 0) + (t.isHighTier ? " <span class=\"text-amber-400\" title=\"" + esc(tr("highTierTitle")) + "\">↑</span>" : "");
-        const modelCell = "<span class=\"muted\" title=\"" + esc((t.modelId || t.model || "") + " · " + (t.pricingProfileLabel || "")) + "\">" + esc(shortModel(t.model || t.modelId)) + "</span>";
+        const tooltipModel = (t.modelId && !PLACEHOLDER_MODEL_RE.test(t.modelId)) ? t.modelId : (t.model || t.modelId || "");
+        const modelCell = "<span class=\"muted\" title=\"" + esc(tooltipModel + " · " + (t.pricingProfileLabel || "")) + "\">" + esc(shortModel(t.model || t.modelId)) + "</span>";
         return "<tr>" +
           "<td class=\"font-medium\">#" + t.turn + "</td>" +
           "<td class=\"wide-only\">" + modelCell + "</td>" +

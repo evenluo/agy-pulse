@@ -4,6 +4,11 @@ All notable changes to this project are documented here. The format follows [Kee
 
 ## [Unreleased]
 
+### Fixed
+
+- Resolved `MODEL_PLACEHOLDER_*` identifiers (such as `MODEL_PLACEHOLDER_M667`) across RPC field selection, dual-route Orchestrator collapsing (`placeholderId <-> backendId / displayName`), transcript `fromModel` backfill, lazy Language Server `GetCommandModelConfigs` / `GetUserStatus` catalog lookup, panel display/tooltips (`Model M667` fallback), and `statusline.mjs`.
+- Tracked auto-compaction limit sources (`rpc` vs. `fallback`), inherited host-reported RPC compaction limits across turns of the same model or family that omit `maxContextTokens`, and labeled the 256k fallback estimate (`Est.` / `估算` badge and reason tooltip in the panel, `~` and `est. compaction limit` in the CLI summary).
+
 ## [0.4.1] - 2026-11-20
 
 ### Added
