@@ -12,6 +12,7 @@ All notable changes to this project are documented here. The format follows [Kee
 - Added collapsible context token breakdown (`#tokenBreakdownSection`) inside the Context card with a color-coded segmented bar, group share pills, and top-8 children per group.
 - Added dynamic auxiliary pane tab title updates via `window.sidecar.ui.setTabTitle` (`Context <pct>%`, prefixed with `⚠` above 85%), header model quota badge (`#quotaBadge`), live `RUN_STATE_RUNNING` pulse indicator, conversation titles in `#convSelect`, `Override` / `自定义` compaction limit badge for `AGY_CLI_AUTO_COMPACT_OVERRIDE`, and a subagents/swarm rollup subcard (`#subagentsSection`) with click-to-inspect navigation.
 - Added `window.__ANTIGRAVITY_SIDECAR_CONFIG__` / `window.__ANTIGRAVITY_SIDECAR_SEARCH__` bootstrap reading, `window.sidecar.onWorkspaceChange`, and `window.sidecar.ui.setTabTitle` to `ui/preload.js`, plus `discoveryCacheTtlMs: 5000` in `server.mjs`.
+- Added adaptive `terminal_width` layout compaction (`stripAnsi`), model-family `data.quota` (`Q:XX%`), `data.cost.subagent_usd` / host cost fallback, running `data.subagents` (`⚡N`), `settings.json` `orchestrator` effort resolution, `AGY_CLI_AUTO_COMPACT_OVERRIDE` context fallback, `hg`/`jj` VCS handling in `resolveGitBranch`, and plain-text `--title` terminal window title mode (`formatTerminalTitle`) in `statusline.mjs` (documented in `README.md`, `README_CN.md`, and `skills/context-monitor/SKILL.md`).
 
 ### Changed
 
