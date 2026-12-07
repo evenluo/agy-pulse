@@ -4,6 +4,12 @@ All notable changes to this project are documented here. The format follows [Kee
 
 ## [Unreleased]
 
+### Added
+
+- Added `parseAutoCompactOverride` and `AGY_CLI_AUTO_COMPACT_OVERRIDE` support in `metrics.mjs` (`rpc > override > fallback` compaction limit precedence and `compaction override` summary output).
+- Integrated `product.v1.ConversationService` RPCs (`GetConversation` and `ListConversations`) in `metrics.mjs` to expose conversation `title` and `runState`, enrich and merge `recentConversations`, and aggregate child conversation `subagents` token/cost rollups without altering parent summary totals.
+- Extracted `cfg.modelId` labels and `quotaInfo` from `GetUserStatus` in `metrics.mjs` (cached for 60s with `GetCommandModelConfigs` fallback) to expose top-level `quota`, plus optional `discoveryCacheTtlMs` caching of `discoverLocalTranscripts()` that always refreshes the active conversation's transcript stats.
+
 ### Changed
 
 - Aligned `plugin.json` with the Antigravity v1 plugin schema (`$schema`, `license`, `keywords`, string `repository`) and expanded `test/manifest.test.mjs` schema assertions.

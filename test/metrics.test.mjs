@@ -16,8 +16,14 @@ import {
   computeTurnCost,
 } from '../sidecars/context-monitor/pricing.mjs';
 import {
+  callConversationRpc,
+  extractModelLabelsFromPayload,
+  extractModelQuotasFromPayload,
+  formatMetricsSummaryText,
+  parseAutoCompactOverride,
   parseDurationSec,
   parseTranscriptMetrics,
+  resolveCompactionLimit,
   getConversationMetrics,
 } from '../sidecars/context-monitor/metrics.mjs';
 import {
@@ -1766,6 +1772,674 @@ describe('Transcript Parser & Multi-Model Aggregation', () => {
         assert.equal(m.modelStats[0].turnCount, 2);
       }
     );
+  });
+
+  it('parses AGY_CLI_AUTO_COMPACT_OVERRIDE tokens, K/M shorthand, and percentages and applies rpc > override > fallback precedence', async () => {
+    assert.equal(parseAutoCompactOverride('700000'), 700000);
+    assert.equal(parseAutoCompactOverride('1'), 1);
+    assert.equal(parseAutoCompactOverride('800K'), 800000);
+    assert.equal(parseAutoCompactOverride('800k'), 800000);
+    assert.equal(parseAutoCompactOverride('0.5M'), 500000);
+    assert.equal(parseAutoCompactOverride('0.29m'), 290000);
+    assert.equal(parseAutoCompactOverride('1.5k'), 1500);
+    assert.equal(parseAutoCompactOverride('80%'), Math.trunc(1048576 * 0.8));
+    assert.equal(parseAutoCompactOverride('50%', 500000), 250000);
+    assert.equal(parseAutoCompactOverride('29%', 1000000), 290000);
+    // Clamping to [1, maxContext]
+    assert.equal(parseAutoCompactOverride('2000000'), 1048576);
+    assert.equal(parseAutoCompactOverride('2M'), 1048576);
+    assert.equal(parseAutoCompactOverride('150%'), 1048576);
+    assert.equal(parseAutoCompactOverride('300000', 200000), 200000);
+    // Empty, invalid, or non-positive values return 0
+    for (const bad of ['', '   ', null, undefined, false, '0', '-500', '0K', '0%', '-10%', 'abc', '800G']) {
+      assert.equal(parseAutoCompactOverride(bad), 0, String(bad));
+    }
+    assert.equal(parseAutoCompactOverride('0.00001%', 1000), 0);
+
+    // resolveCompactionLimit precedence: rpc > override > fallback
+    const rpcTurn = { model: 'Gemini 4 Neon (High)', modelId: 'gemini-pro-orchestrator-neon', _hostCompactionMaxContext: 512000 };
+    const noLimitSameFamily = { model: 'Gemini 4 Hydrogen (Orchestrator)', modelId: 'gemini-flash-worker-agy', _hostCompactionMaxContext: 0 };
+    const noLimitCrossFamily = { model: 'Claude Sonnet 4.6', modelId: 'claude-sonnet-4-6', _hostCompactionMaxContext: 0 };
+
+    assert.deepEqual(
+      resolveCompactionLimit([rpcTurn, noLimitSameFamily], noLimitSameFamily, true, 700000),
+      { limit: 512000, source: 'rpc', fallbackReason: '' }
+    );
+    assert.deepEqual(
+      resolveCompactionLimit([rpcTurn, noLimitCrossFamily], noLimitCrossFamily, true, 700000),
+      { limit: 700000, source: 'override', fallbackReason: '' }
+    );
+    assert.deepEqual(
+      resolveCompactionLimit([noLimitCrossFamily], noLimitCrossFamily, false, 700000),
+      { limit: 700000, source: 'override', fallbackReason: '' }
+    );
+    assert.deepEqual(
+      resolveCompactionLimit([noLimitCrossFamily], noLimitCrossFamily, true, 0),
+      { limit: 256000, source: 'fallback', fallbackReason: 'missing_rpc_limit' }
+    );
+    assert.deepEqual(
+      resolveCompactionLimit([], null, false, 700000),
+      { limit: 700000, source: 'override', fallbackReason: '' }
+    );
+
+    // End-to-end with AGY_CLI_AUTO_COMPACT_OVERRIDE & options.autoCompactOverride
+    const convDir = join(tmpRoot, 'antigravity', 'brain', 'conv-compact-override', '.system_generated', 'logs');
+    mkdirSync(convDir, { recursive: true });
+    writeFileSync(
+      join(convDir, 'transcript.jsonl'),
+      [
+        JSON.stringify({
+          step_index: 1,
+          type: 'PLANNER_RESPONSE',
+          created_at: '2026-12-01T10:00:00Z',
+          input_tokens: 20000,
+          cache_read_tokens: 50000,
+          output_tokens: 400,
+        }),
+      ].join('\n') + '\n',
+      'utf-8'
+    );
+
+    const prevOverride = process.env.AGY_CLI_AUTO_COMPACT_OVERRIDE;
+    const prevLsAddr = process.env.ANTIGRAVITY_LS_ADDRESS;
+    const prevCsrf = process.env.ANTIGRAVITY_CSRF_TOKEN;
+    const lsServer = createServer((req, res) => {
+      if (req.url?.endsWith('/GetCascadeTrajectoryGeneratorMetadata')) {
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(
+          JSON.stringify({
+            generatorMetadata: [
+              {
+                stepIndices: [1],
+                chatModel: {
+                  modelDisplayName: 'Gemini 4 Neon (High)',
+                  chatStartMetadata: { contextWindowMetadata: { maxContextTokens: 512000 } },
+                  usage: { inputTokens: 20000, cacheReadTokens: 50000, outputTokens: 400 },
+                },
+              },
+            ],
+          })
+        );
+        return;
+      }
+      res.writeHead(404);
+      res.end();
+    });
+    await new Promise((r) => lsServer.listen(0, '127.0.0.1', r));
+
+    try {
+      process.env.AGY_CLI_AUTO_COMPACT_OVERRIDE = '700K';
+      delete process.env.ANTIGRAVITY_LS_ADDRESS;
+      delete process.env.ANTIGRAVITY_CSRF_TOKEN;
+
+      const fromEnv = await getConversationMetrics('conv-compact-override', 'auto');
+      assert.equal(fromEnv.summary.compactionMaxContext, 700000);
+      assert.equal(fromEnv.summary.compactionLimitSource, 'override');
+      assert.equal(fromEnv.summary.compactionLimitFallbackReason, '');
+      assert.equal(fromEnv.turns[0].compactionMaxContext, 700000);
+      assert.equal(fromEnv.turns[0].compactionLimitSource, 'override');
+
+      const summaryText = formatMetricsSummaryText(fromEnv);
+      assert.match(summaryText, /70\.0k \/ 700\.0k \(10\.0% of compaction override;/);
+      assert.doesNotMatch(summaryText, /~700\.0k|est\. compaction limit/);
+
+      // options.autoCompactOverride overrides env (including disabling via '')
+      const fromOption = await getConversationMetrics('conv-compact-override', 'auto', {
+        autoCompactOverride: '800K',
+      });
+      assert.equal(fromOption.summary.compactionMaxContext, 800000);
+      assert.equal(fromOption.summary.compactionLimitSource, 'override');
+      assert.notEqual(fromOption.etag, fromEnv.etag);
+
+      const disabledOption = await getConversationMetrics('conv-compact-override', 'auto', {
+        autoCompactOverride: '',
+      });
+      assert.equal(disabledOption.summary.compactionMaxContext, 256000);
+      assert.equal(disabledOption.summary.compactionLimitSource, 'fallback');
+
+      // RPC limit beats AGY_CLI_AUTO_COMPACT_OVERRIDE
+      process.env.ANTIGRAVITY_LS_ADDRESS = `127.0.0.1:${lsServer.address().port}`;
+      process.env.ANTIGRAVITY_CSRF_TOKEN = 'test-csrf-override-rpc';
+      const rpcWins = await getConversationMetrics('conv-compact-override', 'auto');
+      assert.equal(rpcWins.summary.compactionMaxContext, 512000);
+      assert.equal(rpcWins.summary.compactionLimitSource, 'rpc');
+      assert.equal(rpcWins.turns[0].compactionLimitSource, 'rpc');
+    } finally {
+      if (prevOverride === undefined) delete process.env.AGY_CLI_AUTO_COMPACT_OVERRIDE;
+      else process.env.AGY_CLI_AUTO_COMPACT_OVERRIDE = prevOverride;
+      if (prevLsAddr === undefined) delete process.env.ANTIGRAVITY_LS_ADDRESS;
+      else process.env.ANTIGRAVITY_LS_ADDRESS = prevLsAddr;
+      if (prevCsrf === undefined) delete process.env.ANTIGRAVITY_CSRF_TOKEN;
+      else process.env.ANTIGRAVITY_CSRF_TOKEN = prevCsrf;
+      await new Promise((r) => lsServer.close(r));
+    }
+  });
+
+  it('calls ConversationService RPCs cleanly, enriches recentConversations, tracks runState/title, and rolls up subagent costs', async () => {
+    const createConv = (id, lines) => {
+      const dir = join(tmpRoot, 'antigravity', 'brain', id, '.system_generated', 'logs');
+      mkdirSync(dir, { recursive: true });
+      writeFileSync(join(dir, 'transcript.jsonl'), lines.join('\n') + '\n', 'utf-8');
+    };
+
+    createConv('conv-parent-main', [
+      JSON.stringify({
+        step_index: 0,
+        type: 'USER_INPUT',
+        content: '<USER_REQUEST>\nFallback prompt title\n</USER_REQUEST>',
+      }),
+      JSON.stringify({
+        step_index: 1,
+        type: 'PLANNER_RESPONSE',
+        created_at: '2026-12-01T11:00:00Z',
+        model: 'Claude Sonnet 4.6',
+        input_tokens: 10000,
+        cache_read_tokens: 90000,
+        output_tokens: 500,
+      }),
+    ]);
+
+    createConv('conv-child-1', [
+      JSON.stringify({
+        step_index: 0,
+        type: 'USER_INPUT',
+        content: '<USER_REQUEST>\nInvestigate parser\n</USER_REQUEST>',
+      }),
+      JSON.stringify({
+        step_index: 1,
+        type: 'PLANNER_RESPONSE',
+        created_at: '2026-12-01T11:01:00Z',
+        model: 'Gemini 3.8 Flash',
+        input_tokens: 100000,
+        cache_read_tokens: 900000,
+        output_tokens: 10000,
+      }),
+    ]);
+
+    createConv('conv-child-2', [
+      JSON.stringify({
+        step_index: 1,
+        type: 'PLANNER_RESPONSE',
+        created_at: '2026-12-01T11:02:00Z',
+        model: 'Gemini 4 Neon (High)',
+        input_tokens: 50000,
+        cache_read_tokens: 200000,
+        output_tokens: 10000,
+      }),
+    ]);
+
+    let mode = 'normal';
+    const seenHeaders = [];
+    const lsServer = createServer(async (req, res) => {
+      const chunks = [];
+      for await (const c of req) chunks.push(c);
+      let reqBody = {};
+      try {
+        reqBody = JSON.parse(Buffer.concat(chunks).toString('utf-8') || '{}');
+      } catch {
+        reqBody = {};
+      }
+      const url = req.url || '';
+
+      if (url.startsWith('/product.v1.ConversationService/')) {
+        seenHeaders.push({
+          url,
+          connectVer: req.headers['connect-protocol-version'],
+          csrf: req.headers['x-antigravity-csrf-token'],
+        });
+      }
+
+      if (url.endsWith('/non200')) {
+        res.writeHead(500);
+        res.end('fail');
+        return;
+      }
+      if (url.endsWith('/badjson')) {
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end('{not json');
+        return;
+      }
+      if (url.endsWith('/slow')) {
+        await new Promise((r) => setTimeout(r, 200));
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end('{}');
+        return;
+      }
+
+      if (url.endsWith('/GetCascadeTrajectoryGeneratorMetadata')) {
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(
+          JSON.stringify({
+            generatorMetadata: [
+              {
+                stepIndices: [1],
+                chatModel: {
+                  modelDisplayName: 'Claude Sonnet 4.6',
+                  usage: { inputTokens: 10000, cacheReadTokens: 90000, outputTokens: 500 },
+                },
+              },
+            ],
+          })
+        );
+        return;
+      }
+
+      if (url.endsWith('/GetConversation')) {
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        if (reqBody.conversationId === 'conv-child-1') {
+          res.end(
+            JSON.stringify({
+              conversationId: 'conv-child-1',
+              annotations: { title: 'Child 1' },
+              state: { runState: 'RUN_STATE_RUNNING' },
+              metadata: { parentConversationId: 'conv-parent-main' },
+            })
+          );
+          return;
+        }
+        res.end(
+          JSON.stringify({
+            conversationId: reqBody.conversationId,
+            annotations: { title: mode === 'updated' ? 'Updated Parent Title' : 'Main Conversation' },
+            state: { runState: mode === 'updated' ? 'RUN_STATE_IDLE' : 'RUN_STATE_RUNNING', summary: 'Summary Fallback' },
+            metadata: {},
+          })
+        );
+        return;
+      }
+
+      if (url.endsWith('/ListConversations')) {
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        if (reqBody.parentConversationId === 'conv-parent-main') {
+          if (mode === 'nochildren') {
+            res.end(JSON.stringify({ conversations: [] }));
+            return;
+          }
+          res.end(
+            JSON.stringify({
+              conversations: [
+                {
+                  conversationId: 'conv-child-1',
+                  annotations: { title: 'Parser Worker' },
+                  state: { runState: mode === 'updated' ? 'RUN_STATE_IDLE' : 'RUN_STATE_RUNNING' },
+                  metadata: { parentConversationId: 'conv-parent-main' },
+                },
+                {
+                  conversationId: 'conv-child-2',
+                  state: { summary: 'Neon Reviewer', runState: 'RUN_STATE_IDLE' },
+                  metadata: { parentConversationId: 'conv-parent-main' },
+                },
+                {
+                  conversationId: 'conv-child-no-transcript',
+                  annotations: { title: 'Starting Worker' },
+                  state: { runState: 'RUN_STATE_RUNNING' },
+                  metadata: { parentConversationId: 'conv-parent-main' },
+                },
+              ],
+            })
+          );
+          return;
+        }
+        if (reqBody.parentConversationId === 'conv-child-1') {
+          res.end(
+            JSON.stringify({
+              conversations: [{ conversationId: 'conv-grandchild', state: { runState: 'RUN_STATE_IDLE' } }],
+            })
+          );
+          return;
+        }
+        res.end(
+          JSON.stringify({
+            conversations: [
+              {
+                conversationId: 'conv-parent-main',
+                annotations: { title: 'Main Conversation' },
+                state: { runState: 'RUN_STATE_RUNNING' },
+                updateTime: '2026-12-07T10:00:00Z',
+              },
+              {
+                conversationId: 'conv-rpc-only-newest',
+                annotations: { title: 'RPC Only Latest' },
+                state: { runState: 'RUN_STATE_IDLE' },
+                updateTime: '2099-01-01T00:00:00Z',
+              },
+              {
+                conversationId: 'conv-child-1',
+                state: {},
+              },
+            ],
+          })
+        );
+        return;
+      }
+
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ clientModelConfigs: [] }));
+    });
+
+    const prevLsAddr = process.env.ANTIGRAVITY_LS_ADDRESS;
+    const prevCsrf = process.env.ANTIGRAVITY_CSRF_TOKEN;
+    await new Promise((r) => lsServer.listen(0, '127.0.0.1', r));
+
+    try {
+      // Missing env -> null
+      delete process.env.ANTIGRAVITY_LS_ADDRESS;
+      delete process.env.ANTIGRAVITY_CSRF_TOKEN;
+      assert.equal(await callConversationRpc('GetConversation', { conversationId: 'x' }), null);
+
+      // Non-loopback -> null
+      process.env.ANTIGRAVITY_LS_ADDRESS = 'evil.example:9999';
+      process.env.ANTIGRAVITY_CSRF_TOKEN = 'test-csrf-conv';
+      assert.equal(await callConversationRpc('GetConversation', { conversationId: 'x' }), null);
+
+      // Point to mock server
+      process.env.ANTIGRAVITY_LS_ADDRESS = `127.0.0.1:${lsServer.address().port}`;
+      process.env.ANTIGRAVITY_CSRF_TOKEN = 'test-csrf-conv';
+
+      assert.equal(await callConversationRpc('non200', {}), null);
+      assert.equal(await callConversationRpc('badjson', {}), null);
+      assert.equal(await callConversationRpc('slow', {}, 40), null);
+
+      const m = await getConversationMetrics('conv-parent-main', 'auto');
+      // Verify Connect-RPC headers were sent properly
+      assert.ok(seenHeaders.length > 0);
+      for (const h of seenHeaders) {
+        assert.equal(h.connectVer, '1');
+        assert.equal(h.csrf, 'test-csrf-conv');
+      }
+
+      // Title & runState from GetConversation
+      assert.equal(m.title, 'Main Conversation');
+      assert.equal(m.runState, 'RUN_STATE_RUNNING');
+
+      // recentConversations enrichment + RPC-only sorted by updateTime
+      assert.equal(m.recentConversations[0].conversationId, 'conv-rpc-only-newest');
+      assert.equal(m.recentConversations[0].title, 'RPC Only Latest');
+      assert.equal(m.recentConversations[0].runState, 'RUN_STATE_IDLE');
+      const mainRecent = m.recentConversations.find((r) => r.conversationId === 'conv-parent-main');
+      assert.equal(mainRecent.title, 'Main Conversation');
+      assert.equal(mainRecent.runState, 'RUN_STATE_RUNNING');
+      const child1Recent = m.recentConversations.find((r) => r.conversationId === 'conv-child-1');
+      assert.equal('title' in child1Recent, false);
+      assert.equal('runState' in child1Recent, false);
+
+      // Subagents rollup:
+      // child-1: Gemini 3.8 Flash (date >= 2027-01-01? 2026-12-01 < 2027-01-01 -> $0.75 / $0.075 / $3.75):
+      //   0.1M * 0.75 + 0.9M * 0.075 + 0.01M * 3.75 = 0.075 + 0.0675 + 0.0375 = $0.18
+      //   noCache: 1.0M * 0.75 + 0.0375 = $0.7875 -> saved = $0.6075
+      // child-2: Gemini 4 Neon ($3 / $0.15 / $15):
+      //   0.05M * 3 + 0.2M * 0.15 + 0.01M * 15 = 0.15 + 0.03 + 0.15 = $0.33
+      //   noCache: 0.25M * 3 + 0.15 = $0.90 -> saved = $0.57
+      assert.ok(m.subagents);
+      assert.equal(m.subagents.count, 3);
+      assert.equal(m.subagents.runningCount, 2);
+      assert.equal(m.subagents.totalTokens, 1010000 + 260000);
+      assert.ok(Math.abs(m.subagents.totalCostUsd - 0.51) < 1e-9);
+      assert.ok(Math.abs(m.subagents.savedByCacheUsd - 1.1775) < 1e-9);
+      assert.equal(m.subagents.items[0].title, 'Parser Worker');
+      assert.equal(m.subagents.items[0].model, 'Gemini 3.8 Flash');
+      assert.equal(m.subagents.items[1].title, 'Neon Reviewer');
+      assert.equal(m.subagents.items[2].turnCount, 0);
+
+      // Parent summary totals remain unaltered by subagents
+      // Claude Sonnet 4.6: 0.01M*3 + 0.09M*0.3 + 0.0005M*15 = 0.03 + 0.027 + 0.0075 = 0.0645
+      assert.ok(Math.abs(m.summary.totalCostUsd - 0.0645) < 1e-9);
+      assert.equal(m.summary.contextUsed, 100000);
+
+      // ETag updates when title/runState/subagent runState change
+      mode = 'updated';
+      const mUpdated = await getConversationMetrics('conv-parent-main', 'auto');
+      assert.equal(mUpdated.title, 'Updated Parent Title');
+      assert.equal(mUpdated.runState, 'RUN_STATE_IDLE');
+      assert.equal(mUpdated.subagents.runningCount, 1);
+      assert.notEqual(mUpdated.etag, m.etag);
+
+      // No children -> subagents === null; includeSubagents: false -> null; child with parentConversationId -> null
+      mode = 'nochildren';
+      const mNoChildren = await getConversationMetrics('conv-parent-main', 'auto');
+      assert.equal(mNoChildren.subagents, null);
+
+      mode = 'normal';
+      const mDisabledSub = await getConversationMetrics('conv-parent-main', 'auto', {
+        includeSubagents: false,
+      });
+      assert.equal(mDisabledSub.subagents, null);
+
+      const mAsChild = await getConversationMetrics('conv-child-1', 'auto');
+      assert.equal(mAsChild.subagents, null);
+    } finally {
+      if (prevLsAddr === undefined) delete process.env.ANTIGRAVITY_LS_ADDRESS;
+      else process.env.ANTIGRAVITY_LS_ADDRESS = prevLsAddr;
+      if (prevCsrf === undefined) delete process.env.ANTIGRAVITY_CSRF_TOKEN;
+      else process.env.ANTIGRAVITY_CSRF_TOKEN = prevCsrf;
+      await new Promise((r) => lsServer.close(r));
+    }
+  });
+
+  it('extracts cfg.modelId labels and quotaInfo from GetUserStatus, caches catalog, and keeps GetCommandModelConfigs fallback', async () => {
+    const samplePayload = {
+      userStatus: {
+        cascadeModelConfigData: {
+          clientModelConfigs: [
+            {
+              label: 'Gemini 4 Neon (High)',
+              modelId: 'gemini-pro-orchestrator-neon',
+              modelOrAlias: { model: 'MODEL_PLACEHOLDER_M537', alias: 'neon-high' },
+              quotaInfo: { remainingFraction: 0.94, resetTime: '2026-12-07T18:00:00Z' },
+            },
+            {
+              label: 'Exhausted Model',
+              modelId: 'exhausted-id',
+              quotaInfo: { remainingFraction: 0, resetTime: '2026-12-07T19:00:00Z' },
+            },
+            {
+              label: 'Invalid Null Quota',
+              modelId: 'null-quota-id',
+              quotaInfo: { remainingFraction: null, resetTime: '2026-12-07T19:00:00Z' },
+            },
+          ],
+        },
+      },
+    };
+    const labelsMap = extractModelLabelsFromPayload(samplePayload);
+    assert.equal(labelsMap.get('gemini-pro-orchestrator-neon'), 'Gemini 4 Neon (High)');
+    assert.equal(labelsMap.get('MODEL_PLACEHOLDER_M537'), 'Gemini 4 Neon (High)');
+    assert.equal(labelsMap.get('neon-high'), 'Gemini 4 Neon (High)');
+
+    const quotasMap = extractModelQuotasFromPayload(samplePayload);
+    assert.deepEqual(quotasMap.get('gemini-pro-orchestrator-neon'), {
+      remainingFraction: 0.94,
+      resetTime: '2026-12-07T18:00:00Z',
+    });
+    assert.deepEqual(quotasMap.get('Gemini 4 Neon (High)'), {
+      remainingFraction: 0.94,
+      resetTime: '2026-12-07T18:00:00Z',
+    });
+    assert.deepEqual(quotasMap.get('exhausted-id'), {
+      remainingFraction: 0,
+      resetTime: '2026-12-07T19:00:00Z',
+    });
+    assert.equal(quotasMap.has('null-quota-id'), false);
+
+    const convDir = join(tmpRoot, 'antigravity', 'brain', 'conv-quota-status', '.system_generated', 'logs');
+    mkdirSync(convDir, { recursive: true });
+    writeFileSync(
+      join(convDir, 'transcript.jsonl'),
+      [
+        JSON.stringify({
+          step_index: 1,
+          type: 'PLANNER_RESPONSE',
+          created_at: '2026-12-01T12:00:00Z',
+          input_tokens: 10000,
+          cache_read_tokens: 40000,
+          output_tokens: 500,
+        }),
+      ].join('\n') + '\n',
+      'utf-8'
+    );
+
+    let userStatusCalls = 0;
+    let cmdConfigCalls = 0;
+    let quotaVal = 0.88;
+    let dropUserStatusLabels = false;
+    const lsServer = createServer((req, res) => {
+      const url = req.url || '';
+      if (url.endsWith('/GetCascadeTrajectoryGeneratorMetadata')) {
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(
+          JSON.stringify({
+            generatorMetadata: [
+              {
+                stepIndices: [1],
+                chatModel: {
+                  model: 'MODEL_PLACEHOLDER_M537',
+                  responseModel: 'gemini-pro-orchestrator-neon',
+                  usage: { inputTokens: 10000, cacheReadTokens: 40000, outputTokens: 500 },
+                },
+              },
+            ],
+          })
+        );
+        return;
+      }
+      if (url.endsWith('/GetUserStatus')) {
+        userStatusCalls++;
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(
+          JSON.stringify({
+            userStatus: {
+              cascadeModelConfigData: {
+                clientModelConfigs: [
+                  {
+                    ...(dropUserStatusLabels ? {} : { label: 'Gemini 4 Neon (High)' }),
+                    modelId: 'gemini-pro-orchestrator-neon',
+                    quotaInfo: { remainingFraction: quotaVal, resetTime: '2026-12-07T20:00:00Z' },
+                  },
+                ],
+              },
+            },
+          })
+        );
+        return;
+      }
+      if (url.endsWith('/GetCommandModelConfigs')) {
+        cmdConfigCalls++;
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(
+          JSON.stringify({
+            clientModelConfigs: [
+              {
+                label: 'Gemini 4 Neon (Command Fallback)',
+                modelId: 'gemini-pro-orchestrator-neon',
+              },
+            ],
+          })
+        );
+        return;
+      }
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end('{}');
+    });
+
+    const prevLsAddr = process.env.ANTIGRAVITY_LS_ADDRESS;
+    const prevCsrf = process.env.ANTIGRAVITY_CSRF_TOKEN;
+    await new Promise((r) => lsServer.listen(0, '127.0.0.1', r));
+    try {
+      process.env.ANTIGRAVITY_LS_ADDRESS = `127.0.0.1:${lsServer.address().port}`;
+      process.env.ANTIGRAVITY_CSRF_TOKEN = 'test-csrf-quota-1';
+
+      const m1 = await getConversationMetrics('conv-quota-status', 'auto');
+      assert.equal(m1.model, 'Gemini 4 Neon (High)');
+      assert.deepEqual(m1.quota, { remainingFraction: 0.88, resetTime: '2026-12-07T20:00:00Z' });
+      assert.equal(userStatusCalls, 1);
+      assert.equal(cmdConfigCalls, 0);
+
+      // Second call hits 60s catalog cache (even if server quota changes, cache is reused without RPC)
+      quotaVal = 0.25;
+      const m2 = await getConversationMetrics('conv-quota-status', 'auto');
+      assert.equal(userStatusCalls, 1);
+      assert.equal(m2.quota.remainingFraction, 0.88);
+
+      // Different CSRF token busts cache key, refreshes quota & changes etag; also test GetCommandModelConfigs fallback when UserStatus has no labels
+      dropUserStatusLabels = true;
+      process.env.ANTIGRAVITY_CSRF_TOKEN = 'test-csrf-quota-2';
+      const m3 = await getConversationMetrics('conv-quota-status', 'auto');
+      assert.equal(userStatusCalls, 2);
+      assert.equal(cmdConfigCalls, 1);
+      assert.equal(m3.model, 'Gemini 4 Neon (Command Fallback)');
+      assert.equal(m3.quota.remainingFraction, 0.25);
+      assert.notEqual(m3.etag, m1.etag);
+    } finally {
+      if (prevLsAddr === undefined) delete process.env.ANTIGRAVITY_LS_ADDRESS;
+      else process.env.ANTIGRAVITY_LS_ADDRESS = prevLsAddr;
+      if (prevCsrf === undefined) delete process.env.ANTIGRAVITY_CSRF_TOKEN;
+      else process.env.ANTIGRAVITY_CSRF_TOKEN = prevCsrf;
+      await new Promise((r) => lsServer.close(r));
+    }
+  });
+
+  it('caches local transcript discovery when discoveryCacheTtlMs > 0 while always refreshing the active conversation transcript', async () => {
+    const cacheRoot = mkdtempSync(join(tmpdir(), 'agy-disc-cache-'));
+    const prevRoot = process.env.AGY_GEMINI_ROOT;
+    try {
+      process.env.AGY_GEMINI_ROOT = cacheRoot;
+      const convADir = join(cacheRoot, 'antigravity', 'brain', 'conv-disc-a', '.system_generated', 'logs');
+      mkdirSync(convADir, { recursive: true });
+      const pathA = join(convADir, 'transcript.jsonl');
+      const turn1 = JSON.stringify({
+        step_index: 1,
+        type: 'PLANNER_RESPONSE',
+        created_at: '2026-12-01T13:00:00Z',
+        input_tokens: 10000,
+        cache_read_tokens: 20000,
+        output_tokens: 200,
+      });
+      writeFileSync(pathA, turn1 + '\n', 'utf-8');
+
+      const first = await getConversationMetrics('conv-disc-a', 'auto', {
+        discoveryCacheTtlMs: 5000,
+      });
+      assert.equal(first.summary.turnCount, 1);
+      assert.equal(first.recentConversations.length, 1);
+
+      // Write a new sibling conversation B AND update active conversation A on disk
+      const convBDir = join(cacheRoot, 'antigravity', 'brain', 'conv-disc-b', '.system_generated', 'logs');
+      mkdirSync(convBDir, { recursive: true });
+      writeFileSync(join(convBDir, 'transcript.jsonl'), turn1 + '\n', 'utf-8');
+
+      const turn2 = JSON.stringify({
+        step_index: 2,
+        type: 'PLANNER_RESPONSE',
+        created_at: '2026-12-01T13:01:00Z',
+        input_tokens: 12000,
+        cache_read_tokens: 30000,
+        output_tokens: 300,
+      });
+      writeFileSync(pathA, `${turn1}\n${turn2}\n`, 'utf-8');
+
+      // Discovery list remains cached (still 1 recent), while active conv-disc-a refreshes immediately via statSync
+      const second = await getConversationMetrics('conv-disc-a', 'auto', {
+        discoveryCacheTtlMs: 5000,
+      });
+      assert.equal(second.recentConversations.length, 1);
+      assert.equal(second.summary.turnCount, 2);
+      assert.equal(second.summary.contextUsed, 42000);
+      assert.notEqual(second.etag, first.etag);
+
+      // Direct lookup for conv-disc-b still succeeds via findTranscriptById fallback even while discovery is cached
+      const directB = await getConversationMetrics('conv-disc-b', 'auto', {
+        discoveryCacheTtlMs: 5000,
+      });
+      assert.equal(directB.summary.turnCount, 1);
+
+      // With default discoveryCacheTtlMs (0), sibling conv-disc-b is discovered immediately
+      const uncached = await getConversationMetrics('conv-disc-a', 'auto');
+      assert.equal(uncached.recentConversations.length, 2);
+    } finally {
+      if (prevRoot === undefined) delete process.env.AGY_GEMINI_ROOT;
+      else process.env.AGY_GEMINI_ROOT = prevRoot;
+      rmSync(cacheRoot, { recursive: true, force: true });
+    }
   });
 });
 
