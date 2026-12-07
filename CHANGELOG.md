@@ -4,6 +4,8 @@ All notable changes to this project are documented here. The format follows [Kee
 
 ## [Unreleased]
 
+## [0.5.0] - 2026-12-07
+
 ### Added
 
 - Added `parseAutoCompactOverride` and `AGY_CLI_AUTO_COMPACT_OVERRIDE` support in `metrics.mjs` (`rpc > override > fallback` compaction limit precedence and `compaction override` summary output).
@@ -135,7 +137,8 @@ First release under the name agy-pulse. Upgrading from 0.1.0:
 
 - Initial release. Its commit message calls it v1.0.0; it was renumbered before any tag was published.
 
-[Unreleased]: https://github.com/evenluo/agy-pulse/compare/v0.4.1...HEAD
+[Unreleased]: https://github.com/evenluo/agy-pulse/compare/v0.5.0...HEAD
+[0.5.0]: https://github.com/evenluo/agy-pulse/compare/v0.4.1...v0.5.0
 [0.4.1]: https://github.com/evenluo/agy-pulse/compare/v0.4.0...v0.4.1
 [0.4.0]: https://github.com/evenluo/agy-pulse/compare/v0.3.0...v0.4.0
 [0.3.0]: https://github.com/evenluo/agy-pulse/compare/v0.2.0...v0.3.0
