@@ -55,6 +55,7 @@ node install.mjs --help
 1. 首次安装后重启 Antigravity（或打开新窗口），使其发现 Sidecar。
 2. 打开辅助栏，选择 **Context & TPS**。在 Antigravity 内运行时，面板会通过 `window.sidecar` 自动绑定当前对话并跟随宿主的浅色/深色主题。也可以让 Agent “打开 Context & TPS 监控面板”（生成 `[Context & TPS](sidecar://...)` 按钮），或直接运行 `node sidecars/context-monitor/metrics.mjs --transcript <path>` 读取当前对话指标。
 3. 用顶部控件跟随最新对话或选择其他对话、切换计价方案、切换中英文。
+4. 在 Antigravity CLI 中，`statusline.mjs` 支持按 `terminal_width` 自适应折叠（并显示配额与子 Agent 状态），也可通过 `/title node <path>/statusline.mjs --title`（将 `<path>` 替换为已安装的 `sidecars/context-monitor` 目录）设置终端窗口标题。
 
 ## 工作原理
 

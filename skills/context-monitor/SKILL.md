@@ -42,13 +42,14 @@ Check `~/.gemini/config/config.json` (read-only) if accessible, or check whether
   - In plugin mode, link directly to the plugin's Customizations page so the user can toggle it on live without restarting: `[Context & TPS Monitor](customization://<plugin-dir>)`
   - Or instruct the user to run `node "<plugin-root>/install.mjs"` in their own terminal.
 
-## 3. Enable CLI Status Line (`agy` CLI)
+## 3. Enable CLI Status Line & Window Title (`agy` CLI)
 
-If the user wants live metrics in the Antigravity CLI footer, instruct them to run one of:
+If the user wants live metrics in the Antigravity CLI footer or terminal window title, instruct them to run one of:
 
 - Inside an active `agy` session:
   ```text
   /statusline node <plugin-root>/sidecars/context-monitor/statusline.mjs
+  /title node <plugin-root>/sidecars/context-monitor/statusline.mjs --title
   ```
 - Or in their terminal (writes `~/.gemini/antigravity-cli/settings.json` with `stack_with_default: true` while keeping any custom `statusLine` intact):
   ```bash

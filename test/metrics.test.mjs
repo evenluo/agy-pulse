@@ -28,8 +28,10 @@ import {
 } from '../sidecars/context-monitor/metrics.mjs';
 import {
   formatStatusLine,
+  formatTerminalTitle,
   resolveGitBranch,
   splitModelAndEffort,
+  stripAnsi as stripAnsiStatus,
 } from '../sidecars/context-monitor/statusline.mjs';
 
 describe('Pricing & Cost Engine', () => {
@@ -2863,6 +2865,439 @@ describe('CLI StatusLine Renderer (statusline.mjs)', () => {
         { settingsPath: join(tmp, 'missing-settings.json'), cwd: tmp }
       );
       assert.match(stripAnsi(withModellessTranscript), /^Model M667 │ Turns: 1/);
+    } finally {
+      rmSync(tmp, { recursive: true, force: true });
+    }
+  });
+
+  it('progressively compacts statusline segments for terminal_width and preserves full output when absent or 0', async () => {
+    assert.equal(stripAnsiStatus('\x1b[32mQ:93%\x1b[0m \x1b]0;title\x07ok'), 'Q:93% ok');
+
+    const basePayload = {
+      model: { display_name: 'Gemini 4 Argon', effort: 'high' },
+      vcs: { branch: 'feat/adaptive-width', dirty: true },
+      quota: { 'gemini-5h': { remaining_fraction: 0.93 } },
+      context_window: {
+        current_usage: { input_tokens: 20000, cache_read_input_tokens: 80000, output_tokens: 500 },
+        context_window_size: 1048576,
+      },
+    };
+    const mockMetrics = {
+      detectedModel: 'Gemini 4 Argon',
+      summary: {
+        turnCount: 4,
+        modelCount: 1,
+        checkpointCount: 0,
+        sessionTotalTokens: 100500,
+        totalCostUsd: 0.053,
+        avgE2eTps: 100,
+        avgDecodeTps: 140,
+      },
+    };
+
+    const full = await formatStatusLine(basePayload, { metrics: mockMetrics });
+    const fullZeroWidth = await formatStatusLine(
+      { ...basePayload, terminal_width: 0 },
+      { metrics: mockMetrics }
+    );
+    assert.equal(fullZeroWidth, full);
+
+    const fullPlain = stripAnsi(full);
+    assert.match(fullPlain, /\(Dec 140\)/);
+    assert.match(fullPlain, /\(Compact: 0\)/);
+    assert.match(fullPlain, /Cache: 80\.0% \(80\.0k\)/);
+    assert.match(fullPlain, /⎇ feat\/adaptive-width\*/);
+    assert.match(fullPlain, /Turns: 4 \(Compact: 0\)/);
+    assert.match(fullPlain, /ΣTok: 100\.5k \(\$0\.053\)/);
+    assert.match(fullPlain, /Q:93%/);
+
+    // Step (1): drop (Dec N) & (Compact: 0), keep Cache token count
+    const step1 = stripAnsi(
+      await formatStatusLine(
+        { ...basePayload, terminal_width: fullPlain.length - 1 },
+        { metrics: mockMetrics }
+      )
+    );
+    assert.ok(step1.length <= fullPlain.length - 1);
+    assert.doesNotMatch(step1, /\(Dec 140\)/);
+    assert.doesNotMatch(step1, /\(Compact: 0\)/);
+    assert.match(step1, /Turns: 4/);
+    assert.match(step1, /Cache: 80\.0% \(80\.0k\)/);
+
+    // Non-zero compaction count stays visible at step (1)
+    const withCompact = stripAnsi(
+      await formatStatusLine(
+        { ...basePayload, terminal_width: fullPlain.length - 1 },
+        { metrics: { ...mockMetrics, summary: { ...mockMetrics.summary, checkpointCount: 2 } } }
+      )
+    );
+    assert.match(withCompact, /Turns: 4 \(Compact: 2\)/);
+
+    // Step (2): drop Cache token count, keep branch
+    const step2 = stripAnsi(
+      await formatStatusLine(
+        { ...basePayload, terminal_width: step1.length - 1 },
+        { metrics: mockMetrics }
+      )
+    );
+    assert.ok(step2.length <= step1.length - 1);
+    assert.match(step2, /Cache: 80\.0%/);
+    assert.doesNotMatch(step2, /\(80\.0k\)/);
+    assert.match(step2, /⎇ feat\/adaptive-width\*/);
+
+    // Step (3): drop Git/VCS branch, keep Turns
+    const step3 = stripAnsi(
+      await formatStatusLine(
+        { ...basePayload, terminal_width: step2.length - 1 },
+        { metrics: mockMetrics }
+      )
+    );
+    assert.ok(step3.length <= step2.length - 1);
+    assert.doesNotMatch(step3, /⎇ feat\/adaptive-width/);
+    assert.match(step3, /Turns: 4/);
+
+    // Step (4): drop Turns, keep ΣTok
+    const step4 = stripAnsi(
+      await formatStatusLine(
+        { ...basePayload, terminal_width: step3.length - 1 },
+        { metrics: mockMetrics }
+      )
+    );
+    assert.ok(step4.length <= step3.length - 1);
+    assert.doesNotMatch(step4, /Turns:/);
+    assert.match(step4, /ΣTok: 100\.5k/);
+
+    // Step (5): drop ΣTok, keep Cache pct
+    const step5 = stripAnsi(
+      await formatStatusLine(
+        { ...basePayload, terminal_width: step4.length - 1 },
+        { metrics: mockMetrics }
+      )
+    );
+    assert.ok(step5.length <= step4.length - 1);
+    assert.doesNotMatch(step5, /ΣTok:/);
+    assert.match(step5, /Cache: 80\.0%/);
+
+    // Step (6): drop Cache pct, keep Quota
+    const step6 = stripAnsi(
+      await formatStatusLine(
+        { ...basePayload, terminal_width: step5.length - 1 },
+        { metrics: mockMetrics }
+      )
+    );
+    assert.ok(step6.length <= step5.length - 1);
+    assert.doesNotMatch(step6, /Cache:/);
+    assert.match(step6, /Q:93%/);
+
+    // Step (7): drop Quota, keep bar
+    const step7 = stripAnsi(
+      await formatStatusLine(
+        { ...basePayload, terminal_width: step6.length - 1 },
+        { metrics: mockMetrics }
+      )
+    );
+    assert.ok(step7.length <= step6.length - 1);
+    assert.doesNotMatch(step7, /Q:93%/);
+    assert.match(step7, /\[█░░░░░░░\]/);
+
+    // Step (8): shrink bar then omit bar while preserving Core (Model + Ctx + Avg TPS)
+    const step8Shrunk = stripAnsi(
+      await formatStatusLine(
+        { ...basePayload, terminal_width: step7.length - 1 },
+        { metrics: mockMetrics }
+      )
+    );
+    assert.ok(step8Shrunk.length <= step7.length - 1);
+    assert.match(step8Shrunk, /\[[█░]{4}\]/);
+
+    const step8NoBar = stripAnsi(
+      await formatStatusLine(
+        { ...basePayload, terminal_width: step8Shrunk.length - 1 },
+        { metrics: mockMetrics }
+      )
+    );
+    assert.ok(step8NoBar.length <= step8Shrunk.length - 1);
+    assert.doesNotMatch(step8NoBar, /\[[█░]+\]/);
+    assert.match(step8NoBar, /Gemini 4 Argon/);
+    assert.match(step8NoBar, /9\.5%/);
+    assert.match(step8NoBar, /~100 tok\/s/);
+
+    // Very narrow width stays bounded while retaining Core components
+    const narrow = stripAnsi(
+      await formatStatusLine(
+        { ...basePayload, terminal_width: 45 },
+        { metrics: mockMetrics }
+      )
+    );
+    assert.ok(narrow.length <= 45);
+    assert.match(narrow, /Gemini 4 Argon/);
+    assert.match(narrow, /9\.5%/);
+    assert.match(narrow, /~100/);
+  });
+
+  it('selects quota bucket by model family, applies green/yellow/red thresholds, and renders subagent cost and activity', async () => {
+    const quotaPayload = {
+      '3p-5h': { remaining_fraction: 0.93 },
+      '3p-weekly': { remaining_fraction: 0.85 },
+      'gemini-5h': { remaining_fraction: 0.25 },
+      'gemini-weekly': { remaining_fraction: 0.7 },
+    };
+
+    // Claude selects lowest matching 3p bucket (0.85 -> 85%, green >30%)
+    const claudeOut = await formatStatusLine({
+      model: { display_name: 'Claude Opus 5.5' },
+      quota: quotaPayload,
+    });
+    assert.match(stripAnsi(claudeOut), /Q:85%/);
+    assert.ok(claudeOut.includes('\x1b[32mQ:85%\x1b[0m'));
+
+    // Gemini selects lowest matching gemini bucket (0.25 -> 25%, yellow <=30%)
+    const geminiOut = await formatStatusLine({
+      model: { display_name: 'Gemini 4 Neon' },
+      quota: quotaPayload,
+    });
+    assert.match(stripAnsi(geminiOut), /Q:25%/);
+    assert.ok(geminiOut.includes('\x1b[33mQ:25%\x1b[0m'));
+
+    // Unknown model uses lowest non-disabled finite bucket (<=20% -> red)
+    const fallbackRedOut = await formatStatusLine({
+      model: { display_name: 'Custom Model' },
+      quota: {
+        '3p-5h': { remaining_fraction: 0.05, disabled: true },
+        'gemini-5h': { remaining_fraction: Number.NaN },
+        'custom-bucket': { remaining_fraction: 0.2 },
+      },
+    });
+    assert.match(stripAnsi(fallbackRedOut), /Q:20%/);
+    assert.ok(fallbackRedOut.includes('\x1b[31mQ:20%\x1b[0m'));
+
+    // Empty / invalid / disabled-only quota omits Q:
+    const noQuotaOut = await formatStatusLine({
+      model: { display_name: 'Gemini 4 Neon' },
+      quota: { 'gemini-5h': { remaining_fraction: 0.5, disabled: true } },
+    });
+    assert.doesNotMatch(stripAnsi(noQuotaOut), /Q:/);
+
+    // Subagent cost with transcript (turnCount > 0) + running subagent indicator
+    const withSubCostAndRunning = await formatStatusLine(
+      {
+        model: { display_name: 'Gemini 4 Argon' },
+        cost: { subagent_usd: 1.25, total_usd: 2.0 },
+        subagents: [
+          { id: 's1', status: 'running' },
+          { id: 's2', status: 'completed' },
+          { id: 's3', status: 'running' },
+        ],
+      },
+      {
+        metrics: {
+          detectedModel: 'Gemini 4 Argon',
+          summary: { turnCount: 2, modelCount: 1, sessionTotalTokens: 50000, totalCostUsd: 0.12 },
+        },
+      }
+    );
+    const subPlain = stripAnsi(withSubCostAndRunning);
+    assert.match(subPlain, /ΣTok: 50\.0k \(\$0\.120 \+\$1\.25 sub\)/);
+    assert.match(subPlain, /│ ⚡2 │/);
+
+    // Host cost fallback when turnCount === 0
+    const hostCostOnly = stripAnsi(
+      await formatStatusLine({
+        model: { display_name: 'Gemini 4 Argon' },
+        cost: { total_usd: 0.42 },
+        subagents: [{ id: 's1', status: 'completed' }],
+      })
+    );
+    assert.match(hostCostOnly, /Cost: \$0\.420/);
+    assert.doesNotMatch(hostCostOnly, /ΣTok:/);
+    assert.doesNotMatch(hostCostOnly, /⚡/);
+  });
+
+  it('resolves orchestrator effort from settings.json, respects AGY_CLI_AUTO_COMPACT_OVERRIDE, and handles hg/jj vcs', async () => {
+    const tmp = mkdtempSync(join(tmpdir(), 'agy-statusline-v2-'));
+    const prevOverride = process.env.AGY_CLI_AUTO_COMPACT_OVERRIDE;
+    try {
+      const settingsPath = join(tmp, 'settings.json');
+      writeFileSync(
+        settingsPath,
+        JSON.stringify({
+          model: 'Orchestrator',
+          orchestrator: {
+            planner: 'Gemini 4 Neon (High)',
+            executor: { model: 'Gemini 4 Hydrogen', effort: 'low' },
+          },
+        })
+      );
+
+      // Bare Orchestrator resolves planner effort
+      const bareOrch = stripAnsi(
+        await formatStatusLine({ model: { display_name: 'Orchestrator' } }, { settingsPath })
+      );
+      assert.match(bareOrch, /^Orchestrator \[High\]/);
+
+      // Matching variant resolves corresponding orchestrator effort
+      const executorOrch = stripAnsi(
+        await formatStatusLine(
+          { model: { display_name: 'Gemini 4 Hydrogen (Orchestrator)' } },
+          { settingsPath }
+        )
+      );
+      assert.match(executorOrch, /^Gemini 4 Hydrogen \(Orchestrator\) \[low\]/);
+
+      // Mismatching variant does not attach Neon or Hydrogen effort
+      const mismatchOrch = stripAnsi(
+        await formatStatusLine(
+          { model: { display_name: 'Orchestrator (Carbon)' } },
+          { settingsPath }
+        )
+      );
+      assert.match(mismatchOrch, /^Orchestrator \(Carbon\) │/);
+
+      // AGY_CLI_AUTO_COMPACT_OVERRIDE updates fallback denominator, while preserving host used_percentage when hostUsed > 0
+      process.env.AGY_CLI_AUTO_COMPACT_OVERRIDE = '500K';
+      const fallbackCtx = stripAnsi(
+        await formatStatusLine(
+          {
+            model: { display_name: 'Gemini 4 Argon' },
+            context_window: {
+              current_usage: { input_tokens: 100000 },
+              context_window_size: 1048576,
+            },
+          },
+          { settingsPath }
+        )
+      );
+      assert.match(fallbackCtx, /Ctx: 100\.0k\/500\.0k \(20\.0%\)/);
+
+      const hostContractCtx = stripAnsi(
+        await formatStatusLine(
+          {
+            model: { display_name: 'Gemini 4 Argon' },
+            context_window: {
+              total_input_tokens: 100000,
+              total_output_tokens: 50000,
+              context_window_size: 1048576,
+              used_percentage: 14.3,
+            },
+          },
+          { settingsPath }
+        )
+      );
+      assert.match(hostContractCtx, /Ctx: 150\.0k\/1\.05M \(14\.3%\)/);
+
+      // hg & jj VCS handling in resolveGitBranch
+      const hgDir = join(tmp, 'hg-repo');
+      mkdirSync(join(hgDir, '.hg'), { recursive: true });
+      writeFileSync(join(hgDir, '.hg', 'branch'), 'feature-hg\n');
+      assert.deepEqual(
+        resolveGitBranch({ vcs: { type: 'hg', dirty: true }, workspace: { current_dir: hgDir } }),
+        { branch: 'feature-hg', dirty: true }
+      );
+
+      const jjDir = join(tmp, 'jj-repo');
+      mkdirSync(join(jjDir, '.jj'), { recursive: true });
+      assert.deepEqual(
+        resolveGitBranch({ vcs: { type: 'jj' }, workspace: { current_dir: jjDir } }),
+        { branch: '', dirty: false }
+      );
+    } finally {
+      if (prevOverride === undefined) delete process.env.AGY_CLI_AUTO_COMPACT_OVERRIDE;
+      else process.env.AGY_CLI_AUTO_COMPACT_OVERRIDE = prevOverride;
+      rmSync(tmp, { recursive: true, force: true });
+    }
+  });
+
+  it('formats plain-text terminal window titles with state icons, control-char stripping, and --title CLI mode', async () => {
+    const tmp = mkdtempSync(join(tmpdir(), 'agy-title-test-'));
+    try {
+      const settingsPath = join(tmp, 'missing-settings.json');
+      const states = [
+        ['working', '●'],
+        ['tool_use', '●'],
+        ['reviewing', '?'],
+        ['error', '!'],
+        ['idle', '✓'],
+      ];
+      for (const [agent_state, icon] of states) {
+        const title = await formatTerminalTitle(
+          {
+            agent_state,
+            workspace: { current_dir: '/Users/dev/agy-pulse' },
+            model: { display_name: 'Gemini 4 Argon (High)' },
+            context_window: {
+              current_usage: { input_tokens: 104858 },
+              context_window_size: 1048576,
+            },
+            cost: { total_usd: 0.42 },
+          },
+          { settingsPath }
+        );
+        assert.equal(title, `${icon} agy-pulse · Gemini 4 Argon · 10% · $0.420`);
+      }
+
+      // Omits absent segments and strips ANSI / OSC / control chars
+      const sanitized = await formatTerminalTitle(
+        {
+          workspace: { project_dir: '/tmp/\x1b[31mproj\x1b[0m\n\r\x07\x7f' },
+          model: { display_name: '\x1b]0;evil\x07Claude Opus 5.5 (Thinking)' },
+        },
+        { settingsPath }
+      );
+      assert.equal(sanitized, 'proj · Claude Opus 5.5');
+      assert.equal(/[\x00-\x1f\x7f]/.test(sanitized), false);
+
+      // Transcript cost + subagent_usd combination
+      const withMetrics = await formatTerminalTitle(
+        {
+          agent_state: 'working',
+          cwd: '/work/demo',
+          model: { display_name: 'Claude Sonnet 4.6' },
+          cost: { subagent_usd: 0.2 },
+        },
+        {
+          settingsPath,
+          metrics: {
+            detectedModel: 'Claude Sonnet 4.6',
+            summary: {
+              turnCount: 3,
+              lastUncachedTokens: 100000,
+              lastCachedTokens: 400000,
+              maxContext: 1000000,
+              totalCostUsd: 0.85,
+            },
+          },
+        }
+      );
+      assert.equal(withMetrics, '● demo · Claude Sonnet 4.6 · 50% · $1.05');
+
+      // CLI --title entrypoint test
+      const script = fileURLToPath(new URL('../sidecars/context-monitor/statusline.mjs', import.meta.url));
+      const cliOut = await new Promise((resolveRun, rejectRun) => {
+        const child = spawn(process.execPath, [script, '--title'], {
+          cwd: tmp,
+          env: { PATH: process.env.PATH, AGY_GEMINI_ROOT: tmp, AGY_CLI_SETTINGS_PATH: settingsPath },
+        });
+        let stdout = '';
+        child.stdout.on('data', (c) => (stdout += c));
+        const killer = setTimeout(() => {
+          child.kill();
+          rejectRun(new Error('statusline.mjs --title did not exit'));
+        }, 4000);
+        child.on('exit', (code) => {
+          clearTimeout(killer);
+          resolveRun({ code, stdout });
+        });
+        child.stdin.write(
+          JSON.stringify({
+            agent_state: 'idle',
+            workspace: { current_dir: '/tmp/my-repo' },
+            model: { display_name: 'Gemini 4 Neon (High)' },
+            context_window: { used_percentage: 33.4, total_input_tokens: 1000 },
+          })
+        );
+      });
+      assert.equal(cliOut.code, 0);
+      assert.equal(cliOut.stdout, '✓ my-repo · Gemini 4 Neon · 33%\n');
     } finally {
       rmSync(tmp, { recursive: true, force: true });
     }

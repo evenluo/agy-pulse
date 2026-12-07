@@ -55,6 +55,7 @@ node install.mjs --help
 1. Restart Antigravity (or open a new window) after the first install so it discovers the sidecar.
 2. Open the auxiliary pane and select **Context & TPS**. Inside Antigravity, the panel automatically binds to the active conversation via `window.sidecar` and adapts to both light and dark host themes. You can also ask the agent to "open the Context & TPS monitor" (for a `[Context & TPS](sidecar://...)` link) or inspect metrics directly via `node sidecars/context-monitor/metrics.mjs --transcript <path>`.
 3. Use the header controls to follow the latest conversation or pick another one, to change the pricing profile, and to switch between English and Chinese.
+4. In the Antigravity CLI, `statusline.mjs` adapts to `terminal_width` (with quota and subagent indicators) and supports terminal window titles via `/title node <path>/statusline.mjs --title` (pointing `<path>` to your installed `sidecars/context-monitor` directory).
 
 ## How it works
 
