@@ -13,7 +13,7 @@
 
 agy-pulse 是一个原生 [Antigravity Sidecar](#工作原理)。它针对当前对话显示三类信息：
 
-- **离自动压缩还有多远。** Antigravity 在约 256k Token 时压缩上下文，远低于模型的 1M 窗口。Google 没有公布这个阈值，该数值来自 Gemini 模型上的[社区实测](https://github.com/google-antigravity/antigravity-cli/issues/878)；RPC 提供阈值时，agy-pulse 以宿主的值为准。agy-pulse 同时显示这两条线；对按提示词长度分档计价的模型，还显示开始按长上下文价格计费的 200k 线。
+- **离自动压缩还有多远。** Antigravity 传统上在约 256k Token 时触发上下文压缩（来自[社区实测](https://github.com/google-antigravity/antigravity-cli/issues/878)），远低于模型的 1M 窗口；较新的模型可能通过 RPC 返回更高阈值（例如 Gemini 4 Neon 为 512k），Antigravity CLI `v1.5.15+` 也支持通过 `AGY_CLI_AUTO_COMPACT_OVERRIDE` 覆盖。RPC 提供阈值时，agy-pulse 以宿主的值为准，同时显示这两条线；对按提示词长度分档计价的模型，还显示开始按长上下文价格计费的 200k 线。
 - **按 API 标价折算的会话费用。** 按模型分别计算，包含长上下文阶梯价和按日期生效的调价，并显示 Prompt Cache 节省的金额。
 - **时间花在哪里。** 首字延迟（TTFT）、端到端 TPS 和纯解码 TPS，并把 Thinking Token 与可见输出分开。
 
@@ -104,11 +104,10 @@ Antigravity 按 `sidecar.json` 启动 `sidecars/context-monitor/server.mjs`。�
 
 ## 限制
 
-- 费用是按公开标价的估算，不反映你的 Antigravity 套餐、配额或协议价，厂商调价后会过时。
+- 费用是按公开标价的估算，不反映你的 Antigravity 套餐、配额或协议价（不过在 Antigravity App `v2.38.0+` 的 BYOK 个人 Gemini API Key 模式下，按 API 标价估算的费用会非常接近实际账单），厂商调价后会过时。
 - 没有 RPC 时，TTFT 和 Thinking/正文拆分不可用，耗时由 Transcript 步骤时间戳估算。
 - Transcript 格式和 RPC 属于 Antigravity 内部实现，宿主更新可能改变它们。
-- GPT-OSS 120B 没有厂商标价，按 Gemini 3.1 Pro 计价。Antigravity 将在 2026-11-02 移除该模型。
-- 256k 压缩默认值是在 Gemini 模型上实测的。没有 RPC 数据时，非 Gemini 模型也使用这个默认值。
+- 256k 压缩回退值来自早期 Gemini 模型实测。较新模型可能回报更高的 RPC 阈值（例如 Gemini 4 Neon 为 512k），Antigravity CLI `v1.5.15+` 支持 `AGY_CLI_AUTO_COMPACT_OVERRIDE`；没有 RPC 数据时，非 Gemini 模型也使用该 256k 回退值。
 - CI 覆盖 Linux、macOS 和 Windows。CI 只运行测试，不包含真实的 Antigravity 环境。
 
 ## 排障
@@ -125,6 +124,7 @@ Antigravity 按 `sidecar.json` 启动 `sidecars/context-monitor/server.mjs`。�
 
 ```bash
 npm test                                         # node:test，无需安装依赖
+agy plugin validate .                            # 校验 plugin.json 与插件结构
 AGY_GEMINI_ROOT=test/fixtures/demo npm start     # 用示例数据启动面板：http://127.0.0.1:18990
 ```
 

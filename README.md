@@ -13,7 +13,7 @@
 
 agy-pulse is a native [Antigravity sidecar](#how-it-works) that shows, for the conversation you are in:
 
-- **How close you are to auto-compaction.** Antigravity compacts context at about 256k tokens, well below the model's 1M window. Google does not document this threshold; it comes from [community measurements](https://github.com/google-antigravity/antigravity-cli/issues/878) on Gemini, and agy-pulse uses the host's value when the RPC reports one. agy-pulse shows both limits and, for models priced by prompt length, the 200k line above which long-context prices apply.
+- **How close you are to auto-compaction.** Antigravity historically compacts context around 256k tokens (from [community measurements](https://github.com/google-antigravity/antigravity-cli/issues/878)), well below the model's 1M window, while newer models may report higher RPC thresholds (such as 512k on Gemini 4 Neon) and Antigravity CLI `v1.5.15+` supports `AGY_CLI_AUTO_COMPACT_OVERRIDE`. agy-pulse uses the host's RPC value when reported and shows both limits plus, for models priced by prompt length, the 200k line above which long-context prices apply.
 - **What the session would cost at API list prices**, per model, including long-context and dated price changes, and the amount prompt caching saved.
 - **Where the time goes.** Time to first token (TTFT), end-to-end TPS, and pure decode TPS, with thinking tokens split from visible output.
 
@@ -104,11 +104,10 @@ Report vulnerabilities privately; see [SECURITY.md](SECURITY.md).
 
 ## Limitations
 
-- Costs are estimates at public list prices. They do not reflect your Antigravity plan, quotas, or negotiated rates, and they go stale when vendors change prices.
+- Costs are estimates at public list prices. They do not reflect your Antigravity plan, quotas, or negotiated rates (though in Antigravity App `v2.38.0+` BYOK mode with a personal Gemini API key, API list-price estimates closely reflect actual billing), and they go stale when vendors change prices.
 - Without RPC, TTFT and the thinking/response split are not available, and durations are estimated from transcript step timestamps.
 - The transcript format and the RPC are Antigravity internals. A host update can change them.
-- GPT-OSS 120B has no vendor list price and is billed as Gemini 3.1 Pro. Antigravity removes it on 2026-11-02.
-- The 256k compaction default is measured on Gemini models. Without RPC data, non-Gemini models use the same default.
+- The 256k compaction fallback is measured on earlier Gemini models. Newer models may report higher RPC thresholds (for example, 512k on Gemini 4 Neon), Antigravity CLI `v1.5.15+` supports `AGY_CLI_AUTO_COMPACT_OVERRIDE`, and without RPC data non-Gemini models use the same 256k fallback.
 - CI covers Linux, macOS, and Windows. It runs the tests, not a live Antigravity host.
 
 ## Troubleshooting
@@ -125,6 +124,7 @@ Report vulnerabilities privately; see [SECURITY.md](SECURITY.md).
 
 ```bash
 npm test                                         # node:test, no install step needed
+agy plugin validate .                            # validate plugin.json and plugin layout
 AGY_GEMINI_ROOT=test/fixtures/demo npm start     # panel with demo data at http://127.0.0.1:18990
 ```
 

@@ -4,6 +4,11 @@ All notable changes to this project are documented here. The format follows [Kee
 
 ## [Unreleased]
 
+### Changed
+
+- Aligned `plugin.json` with the Antigravity v1 plugin schema (`$schema`, `license`, `keywords`, string `repository`) and expanded `test/manifest.test.mjs` schema assertions.
+- Updated `README.md` and `README_CN.md` to remove the retired GPT-OSS 120B limitation, note higher model-specific RPC compaction thresholds (e.g., 512k on Gemini 4 Neon) and CLI `v1.5.15+` `AGY_CLI_AUTO_COMPACT_OVERRIDE`, document Antigravity App `v2.38.0+` BYOK billing alignment, and list `agy plugin validate` under Development.
+
 ### Fixed
 
 - Resolved `MODEL_PLACEHOLDER_*` identifiers (such as `MODEL_PLACEHOLDER_M667`) across RPC field selection, dual-route Orchestrator collapsing (`placeholderId <-> backendId / displayName`), transcript `fromModel` backfill, lazy Language Server `GetCommandModelConfigs` / `GetUserStatus` catalog lookup, panel display/tooltips (`Model M667` fallback), and `statusline.mjs`.
