@@ -73,8 +73,10 @@
     .space-y-2\.5 > * + * { margin-top: 10px; }
     .space-y-3 > * + * { margin-top: 12px; }
     .flex { display: flex; }
+    .inline-flex { display: inline-flex; }
     .flex-wrap { flex-wrap: wrap; }
     .flex-auto { flex: 1 1 auto; }
+    .flex-1 { flex: 1 1 0%; }
     .inline-block { display: inline-block; }
     .grid { display: grid; }
     .grid-cols-1 { grid-template-columns: repeat(1, minmax(0, 1fr)); }
@@ -89,10 +91,81 @@
     }
     table.no-ttft .col-ttft { display: none; }
     /* Badges filled by renderData stay hidden until they have text. */
-    #ctxStatusBadge:empty, #turnCountBadge:empty, #pricingModelTag:empty, #compSourceBadge:empty { display: none; }
+    #ctxStatusBadge:empty, #turnCountBadge:empty, #pricingModelTag:empty, #compSourceBadge:empty, #quotaBadge:empty, #convTitle:empty { display: none; }
+    @keyframes pulse-live {
+      0%, 100% {
+        opacity: 1;
+        box-shadow: 0 0 0 0 rgba(52, 211, 153, 0.55);
+      }
+      50% {
+        opacity: 0.65;
+        box-shadow: 0 0 0 4px rgba(52, 211, 153, 0);
+      }
+    }
+    @media (prefers-reduced-motion: no-preference) {
+      #liveDot.is-running, .pulse-dot.is-running {
+        animation: pulse-live 1.6s ease-in-out infinite;
+      }
+    }
+    details > summary { list-style: none; }
+    details > summary::-webkit-details-marker { display: none; }
+    .details-chevron {
+      display: inline-block;
+      transition: transform 0.15s ease;
+      font-size: 12px;
+      width: 10px;
+      text-align: center;
+      line-height: 1;
+    }
+    details[open] > summary .details-chevron { transform: rotate(90deg); }
+    .breakdown-pill {
+      background: rgba(148, 163, 184, 0.08);
+      border: 1px solid rgba(148, 163, 184, 0.16);
+      border-radius: 9999px;
+      padding: 1px 7px;
+      font-size: 10.5px;
+      display: inline-flex;
+      align-items: center;
+      gap: 4px;
+      max-width: 100%;
+    }
+    .subagent-row {
+      background: rgba(15, 23, 42, 0.35);
+      border: 1px solid var(--border, rgba(148, 163, 184, 0.16));
+      border-radius: 6px;
+      padding: 5px 8px;
+      width: 100%;
+      text-align: left;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+    }
+    .subagent-row:hover { border-color: rgba(167, 139, 250, 0.5); }
+    :root {
+      --tb-chat: #38bdf8;
+      --tb-system: #a78bfa;
+      --tb-tools: #fbbf24;
+      --tb-mcp: #fb923c;
+      --tb-skills: #34d399;
+      --tb-rules: #2dd4bf;
+      --tb-subagents: #fb7185;
+      --tb-other: #94a3b8;
+    }
+    :root[data-theme="light"] {
+      --tb-chat: #0284c7;
+      --tb-system: #7c3aed;
+      --tb-tools: #d97706;
+      --tb-mcp: #ea580c;
+      --tb-skills: #059669;
+      --tb-rules: #0d9488;
+      --tb-subagents: #e11d48;
+      --tb-other: #64748b;
+    }
     .items-center { align-items: center; }
     .items-baseline { align-items: baseline; }
     .justify-between { justify-content: space-between; }
+    .gap-px { gap: 1px; }
     .gap-1 { gap: 4px; }
     .gap-1\.5 { gap: 6px; }
     .gap-2 { gap: 8px; }
@@ -136,6 +209,9 @@
     .border-amber-500\/40 { border-color: rgba(245, 158, 11, 0.4); }
     .border-rose-500\/30 { border-color: rgba(244, 63, 94, 0.3); }
     .border-sky-500\/25 { border-color: rgba(14, 165, 233, 0.25); }
+    .border-sky-500\/30 { border-color: rgba(14, 165, 233, 0.3); }
+    .border-violet-500\/25 { border-color: rgba(139, 92, 246, 0.25); }
+    .border-violet-500\/30 { border-color: rgba(139, 92, 246, 0.3); }
     .px-1 { padding-left: 4px; padding-right: 4px; }
     .px-1\.5 { padding-left: 6px; padding-right: 6px; }
     .px-2 { padding-left: 8px; padding-right: 8px; }
@@ -143,10 +219,15 @@
     .py-2\.5 { padding-top: 10px; padding-bottom: 10px; }
     .pt-0\.5 { padding-top: 2px; }
     .pt-1 { padding-top: 4px; }
+    .pt-1\.5 { padding-top: 6px; }
     .pt-2 { padding-top: 8px; }
+    .pl-3 { padding-left: 12px; }
     .mr-1 { margin-right: 4px; }
     .ml-auto { margin-left: auto; }
+    .text-left { text-align: left; }
+    .text-right { text-align: right; }
     .text-\[10px\] { font-size: 10px; }
+    .text-\[10\.5px\] { font-size: 10.5px; }
     .text-\[11px\] { font-size: 11px; }
     .text-xs { font-size: 12px; }
     .text-sm { font-size: 13.5px; }
@@ -173,6 +254,7 @@
     .bg-emerald-500\/15 { background-color: rgba(16, 185, 129, 0.15); }
     .bg-sky-400 { background-color: #38bdf8; }
     .bg-sky-500\/10 { background-color: rgba(14, 165, 233, 0.1); }
+    .bg-amber-400 { background-color: #fbbf24; }
     .bg-amber-500 { background-color: #f59e0b; }
     .bg-amber-500\/15 { background-color: rgba(245, 158, 11, 0.15); }
     .bg-amber-500\/30 { background-color: rgba(245, 158, 11, 0.3); }
@@ -181,10 +263,23 @@
     .bg-rose-500\/15 { background-color: rgba(244, 63, 94, 0.15); }
     .bg-rose-400\/90 { background-color: rgba(251, 113, 133, 0.9); }
     .bg-violet-400 { background-color: #a78bfa; }
+    .bg-violet-500\/10 { background-color: rgba(139, 92, 246, 0.1); }
     .bg-violet-500\/15 { background-color: rgba(139, 92, 246, 0.15); }
+    .bg-slate-400 { background-color: #94a3b8; }
     .bg-slate-500\/15 { background-color: rgba(100, 116, 139, 0.15); }
     .bg-slate-500\/20 { background-color: rgba(100, 116, 139, 0.2); }
     :root[data-theme="light"] .subcard { background: rgba(15, 23, 42, 0.035); }
+    :root[data-theme="light"] .breakdown-pill {
+      background: rgba(15, 23, 42, 0.045);
+      border-color: rgba(15, 23, 42, 0.12);
+    }
+    :root[data-theme="light"] .subagent-row {
+      background: rgba(255, 255, 255, 0.72);
+      border-color: rgba(15, 23, 42, 0.12);
+    }
+    :root[data-theme="light"] .subagent-row:hover {
+      border-color: rgba(109, 40, 217, 0.45);
+    }
     :root[data-theme="light"] .text-emerald-400 { color: #059669; }
     :root[data-theme="light"] .text-sky-400 { color: #0284c7; }
     :root[data-theme="light"] .text-amber-400,
@@ -198,12 +293,13 @@
 <body class="antialiased">
   <div class="panel-shell space-y-2.5 text-xs max-w-5xl mx-auto">
 
-  <!-- Header: model, data source, conversation, controls -->
+  <!-- Header: model, data source, quota, conversation, controls -->
   <div class="card flex flex-wrap items-center justify-between gap-2 py-2.5">
-    <div class="flex flex-auto items-center gap-2 min-w-0">
+    <div class="flex flex-wrap flex-auto items-center gap-2 min-w-0">
       <span id="liveDot" class="inline-block w-2 h-2 rounded-full bg-emerald-400 shrink-0"></span>
       <span class="font-semibold text-sm truncate shrink-0 max-w-[60%]" id="modelBadge">Context & TPS</span>
       <span id="sourceBadge" class="px-1.5 py-0.5 rounded text-[11px] border border-current opacity-80 shrink-0">RPC</span>
+      <span id="quotaBadge" class="px-1.5 py-0.5 rounded text-[11px] font-medium border shrink-0" style="display: none"></span>
       <span id="convTitle" class="muted truncate min-w-0"></span>
     </div>
     <div class="flex flex-wrap items-center gap-1.5">
@@ -270,6 +366,21 @@
         <div id="tick256kPhys" class="absolute top-0 bottom-0 w-[2px] bg-rose-400/90 z-10" style="left: 24.41%" data-i18n-title="tickCompTitle"></div>
       </div>
     </div>
+
+    <details id="tokenBreakdownSection" class="pt-2 border-t border-slate-500/15 space-y-1.5" style="display: none">
+      <summary class="cursor-pointer select-none space-y-1.5">
+        <div class="flex flex-wrap items-center justify-between gap-1 text-[11px]">
+          <span class="inline-flex items-center gap-1.5 font-medium">
+            <span class="details-chevron muted">▸</span>
+            <span data-i18n="tokenBreakdownTitle">上下文构成</span>
+          </span>
+          <span id="tokenBreakdownSummaryMeta" class="muted tabular-nums"></span>
+        </div>
+        <div id="tokenBreakdownBar" class="w-full h-2 rounded-full bg-slate-500/20 overflow-hidden flex gap-px"></div>
+        <div id="tokenBreakdownPills" class="flex flex-wrap gap-1.5"></div>
+      </summary>
+      <div id="tokenBreakdownBody" class="pt-1.5 space-y-1.5"></div>
+    </details>
   </div>
 
   <!-- Speed, last turn, cache -->
@@ -350,6 +461,27 @@
       </div>
     </div>
 
+    <div id="subagentsSection" class="subcard border-violet-500/25 bg-violet-500/10 space-y-2" style="display: none">
+      <div class="flex flex-wrap items-center justify-between gap-1.5">
+        <div class="flex flex-wrap items-center gap-1.5">
+          <span id="subagentsCountBadge" class="font-semibold text-xs text-violet-400"></span>
+          <span id="subagentsRunningBadge" class="px-1.5 py-0.5 rounded bg-emerald-500/15 text-emerald-400 border border-emerald-500/30 text-[10px]" style="display: none"></span>
+          <span id="subagentsMetaText" class="muted text-[11px] tabular-nums"></span>
+        </div>
+        <div class="flex items-baseline gap-1.5 tabular-nums">
+          <span class="muted text-[11px]" data-i18n="subagentsCombined">合并总计</span>
+          <span id="subagentsCombinedCost" class="font-bold text-sm text-emerald-400"></span>
+        </div>
+      </div>
+      <details id="subagentsDetails">
+        <summary class="cursor-pointer muted text-[11px] select-none inline-flex items-center gap-1">
+          <span class="details-chevron">▸</span>
+          <span data-i18n="subagentsExpand">查看子代理明细</span>
+        </summary>
+        <div id="subagentsList" class="space-y-1 pt-1.5"></div>
+      </details>
+    </div>
+
     <div class="pt-2 border-t border-slate-500/15 space-y-2">
       <div class="font-medium text-xs" data-i18n="perModelTitle">按模型</div>
       <div id="modelStatsList" class="space-y-2"></div>
@@ -404,6 +536,12 @@
         langToggleTitle: "Switch to English",
         srcRpcTitle: "数据来自 Language Server，耗时精确到毫秒",
         srcTranscriptTitle: "数据来自 Transcript，耗时按秒估算",
+        runStateRunning: "运行中",
+        runStateCancelling: "取消中",
+        runStateIdle: "空闲",
+        quotaBadge: "配额 {n}%",
+        quotaResetAt: "剩余配额，将于 {t} 重置",
+        quotaRemainingTitle: "当前模型剩余配额",
         ctxHeroTitle: "Context 用量",
         turnCount: "{n} 轮",
         compactedCount: " · 已压缩 {n} 次",
@@ -412,8 +550,10 @@
         statusDanger: "🔴 即将自动压缩",
         compBarTitle: "自动压缩阈值",
         compEstBadge: "估算",
+        compOverrideBadge: "自定义",
         compEstNoRpcTitle: "当前为 Transcript 模式（未连上 RPC），按默认 256k 估算；实际压缩阈值以宿主为准",
         compEstMissingRpcTitle: "RPC 未返回压缩上限（maxContextTokens），按默认 256k 估算；实际阈值以宿主为准",
+        compOverrideTitle: "已通过 AGY_CLI_AUTO_COMPACT_OVERRIDE 自定义自动压缩阈值",
         compRpcTitle: "宿主 RPC 提供的自动压缩阈值",
         compLeft: "还剩 {n}",
         compLeftEst: "约剩 {n}",
@@ -421,6 +561,11 @@
         tick200kTitle: "超过 200k 输入后按长上下文价格计费",
         tickCompTitle: "自动压缩阈值",
         physBarTitle: "模型窗口",
+        tokenBreakdownTitle: "上下文构成",
+        tokenBreakdownGroups: "{n} 项 · 点击展开",
+        tokenBreakdownTotal: "共 {n}",
+        tokenBreakdownMore: "+{n} 项",
+        tokenBreakdownGroupFallback: "其他",
         speedTitle: "速度",
         modeE2e: "均值 · 含等待",
         modeDec: "均值 · 仅解码",
@@ -452,6 +597,14 @@
         cumOutput: "输出 Token",
         inSplit: "缓存 {a} · 新增 {b}",
         outSplit: "思考 {a} · 正文 {b}",
+        subagentsCount: "+{n} 个子代理",
+        subagentsCountOne: "+1 个子代理",
+        subagentsRunning: "{n} 运行中",
+        subagentsSummaryMeta: "{tokens} Token · {cost}",
+        subagentsCombined: "合并总计",
+        subagentsExpand: "查看子代理明细",
+        subagentsRowMeta: "{turns} 轮",
+        subagentsRowClickTitle: "点击在面板中查看该子代理对话",
         perModelTitle: "按模型",
         priceAs: "计价：{p}",
         saved: "省 {n}",
@@ -488,6 +641,12 @@
         langToggleTitle: "切换到中文",
         srcRpcTitle: "Data from the Language Server, millisecond timing",
         srcTranscriptTitle: "Data from the transcript, timing estimated in seconds",
+        runStateRunning: "Running",
+        runStateCancelling: "Cancelling",
+        runStateIdle: "Idle",
+        quotaBadge: "Quota {n}%",
+        quotaResetAt: "Remaining quota · resets {t}",
+        quotaRemainingTitle: "Remaining model quota",
         ctxHeroTitle: "Context",
         turnCount: "{n} turns",
         compactedCount: " · compacted {n}×",
@@ -496,8 +655,10 @@
         statusDanger: "🔴 Auto-compaction soon",
         compBarTitle: "Auto-compaction limit",
         compEstBadge: "Est.",
+        compOverrideBadge: "Override",
         compEstNoRpcTitle: "Transcript mode (RPC unavailable); using default 256k estimate. Actual limit depends on host.",
         compEstMissingRpcTitle: "RPC did not report maxContextTokens; using default 256k estimate. Actual limit depends on host.",
+        compOverrideTitle: "Auto-compaction limit configured via AGY_CLI_AUTO_COMPACT_OVERRIDE",
         compRpcTitle: "Auto-compaction limit reported by host RPC",
         compLeft: "{n} left",
         compLeftEst: "~{n} left",
@@ -505,6 +666,11 @@
         tick200kTitle: "Input above 200k is billed at the long-context price",
         tickCompTitle: "Auto-compaction threshold",
         physBarTitle: "Model window",
+        tokenBreakdownTitle: "Context breakdown",
+        tokenBreakdownGroups: "{n} groups · click for details",
+        tokenBreakdownTotal: "{n} total",
+        tokenBreakdownMore: "+{n} more",
+        tokenBreakdownGroupFallback: "Other",
         speedTitle: "Speed",
         modeE2e: "avg · incl. wait",
         modeDec: "avg · decode only",
@@ -536,6 +702,14 @@
         cumOutput: "Output tokens",
         inSplit: "{a} cached · {b} new",
         outSplit: "thinking {a} · response {b}",
+        subagentsCount: "+{n} subagents",
+        subagentsCountOne: "+1 subagent",
+        subagentsRunning: "{n} active",
+        subagentsSummaryMeta: "{tokens} tokens · {cost}",
+        subagentsCombined: "Combined total",
+        subagentsExpand: "Show subagents",
+        subagentsRowMeta: "{turns} turns",
+        subagentsRowClickTitle: "Click to inspect this subagent conversation",
         perModelTitle: "By model",
         priceAs: "Price: {p}",
         saved: "saved {n}",
@@ -594,6 +768,7 @@
     const hostConvId = (window.sidecar && window.sidecar.conversationId) || params.get("conversationId") || "";
     let selectedConvId = hostConvId;
     let lastEtag = "";
+    let lastTabTitle = null;
     let lastMetricsData = null;
     const convSelect = document.getElementById("convSelect");
     const pricingSelect = document.getElementById("pricingSelect");
@@ -651,6 +826,16 @@
       }
       fetchAndRender();
     });
+    document.getElementById("subagentsList").addEventListener("click", function(e) {
+      const row = e.target.closest("[data-conv-id]");
+      if (!row) return;
+      const convId = row.getAttribute("data-conv-id");
+      if (!convId) return;
+      selectedConvId = convId;
+      autoFollow.checked = false;
+      lastEtag = "";
+      fetchAndRender();
+    });
 
     function fmtNum(n) {
       return Number(n || 0).toLocaleString("en-US");
@@ -671,6 +856,183 @@
       return String(v == null ? "" : v).replace(/[&<>"']/g, function(c) {
         return { "&": "&amp;", "<": "&lt;", ">": "&gt;", "\"": "&quot;", "'": "&#39;" }[c];
       });
+    }
+    function formatResetTime(raw) {
+      if (!raw) return "";
+      const d = new Date(raw);
+      if (Number.isNaN(d.getTime())) return String(raw);
+      const locale = currentLang === "zh" ? "zh-CN" : "en-US";
+      try {
+        return d.toLocaleString(locale, { month: "short", day: "numeric", hour: "2-digit", minute: "2-digit" });
+      } catch {
+        return d.toLocaleString();
+      }
+    }
+    function breakdownColorVar(group) {
+      const raw = String((group && (group.type || group.name || group.source)) || "")
+        .toLowerCase()
+        .replace(/[_-]+/g, " ");
+      const nameRaw = String((group && group.name) || "")
+        .toLowerCase()
+        .replace(/[_-]+/g, " ");
+      const combined = nameRaw + " " + raw;
+      if (combined.includes("mcp")) return "var(--tb-mcp)";
+      if (combined.includes("subagent")) return "var(--tb-subagents)";
+      if (combined.includes("skill")) return "var(--tb-skills)";
+      if (combined.includes("rule") || combined.includes("workflow") || combined.includes("memory")) return "var(--tb-rules)";
+      if (combined.includes("system")) return "var(--tb-system)";
+      if (combined.includes("tool")) return "var(--tb-tools)";
+      if (combined.includes("chat") || combined.includes("message") || combined.includes("history")) return "var(--tb-chat)";
+      return "var(--tb-other)";
+    }
+    function renderTokenBreakdown(tb) {
+      const section = document.getElementById("tokenBreakdownSection");
+      const barEl = document.getElementById("tokenBreakdownBar");
+      const pillsEl = document.getElementById("tokenBreakdownPills");
+      const bodyEl = document.getElementById("tokenBreakdownBody");
+      const metaEl = document.getElementById("tokenBreakdownSummaryMeta");
+      const rawGroups = tb && Array.isArray(tb.groups) ? tb.groups : [];
+      if (rawGroups.length === 0) {
+        section.style.display = "none";
+        barEl.innerHTML = "";
+        pillsEl.innerHTML = "";
+        bodyEl.innerHTML = "";
+        metaEl.textContent = "";
+        return;
+      }
+      section.style.display = "";
+      const normNum = function(v) {
+        const n = Number(v || 0);
+        return Number.isFinite(n) && n > 0 ? n : 0;
+      };
+      const sorted = rawGroups
+        .map(function(g) {
+          return {
+            name: String((g && (g.name || g.type || g.source)) || tr("tokenBreakdownGroupFallback")),
+            tokens: normNum(g && g.numTokens),
+            color: breakdownColorVar(g),
+            children: Array.isArray(g && g.children) ? g.children : []
+          };
+        })
+        .sort(function(a, b) { return b.tokens - a.tokens; });
+      const total = sorted.reduce(function(acc, g) { return acc + g.tokens; }, 0);
+      metaEl.textContent = tr("tokenBreakdownTotal", { n: fmtCompact(total) }) + " · " + tr("tokenBreakdownGroups", { n: sorted.length });
+
+      barEl.innerHTML = sorted.map(function(g) {
+        if (g.tokens <= 0 || total <= 0) return "";
+        const pct = Math.min(100, (g.tokens / total) * 100);
+        const tip = g.name + ": " + fmtNum(g.tokens) + " (" + pct.toFixed(1) + "%)";
+        return "<div style=\"width: " + pct.toFixed(2) + "%; min-width: 2px; background-color: " + g.color + "\" title=\"" + esc(tip) + "\"></div>";
+      }).join("");
+
+      pillsEl.innerHTML = sorted.map(function(g) {
+        const pct = total > 0 ? (g.tokens / total) * 100 : 0;
+        const tip = g.name + ": " + fmtNum(g.tokens) + " (" + pct.toFixed(1) + "%)";
+        return "<span class=\"breakdown-pill\" title=\"" + esc(tip) + "\">" +
+          "<span class=\"inline-block w-2 h-2 rounded-full shrink-0\" style=\"background-color: " + g.color + "\"></span>" +
+          "<span class=\"truncate\">" + esc(g.name) + "</span>" +
+          "<span class=\"tabular-nums font-medium shrink-0\">" + esc(fmtCompact(g.tokens)) + "</span>" +
+          "<span class=\"muted tabular-nums shrink-0\">" + esc(pct.toFixed(1)) + "%</span>" +
+        "</span>";
+      }).join("");
+
+      bodyEl.innerHTML = sorted.map(function(g) {
+        const pct = total > 0 ? (g.tokens / total) * 100 : 0;
+        const sortedChildren = g.children
+          .slice()
+          .sort(function(a, b) { return normNum(b && b.numTokens) - normNum(a && a.numTokens); });
+        const topChildren = sortedChildren.slice(0, 8);
+        const extraCount = sortedChildren.length - topChildren.length;
+        const childrenHtml = topChildren.length > 0
+          ? ("<div class=\"pl-3 space-y-0.5 text-[11px]\">" +
+              topChildren.map(function(c) {
+                const cName = String((c && c.name) || tr("tokenBreakdownGroupFallback"));
+                const cTok = normNum(c && c.numTokens);
+                const cPct = total > 0 ? (cTok / total) * 100 : 0;
+                return "<div class=\"flex items-center justify-between gap-2\">" +
+                  "<span class=\"muted truncate min-w-0\" title=\"" + esc(cName) + "\">" + esc(cName) + "</span>" +
+                  "<span class=\"tabular-nums shrink-0\">" + esc(fmtCompact(cTok)) + " <span class=\"muted\">(" + esc(cPct.toFixed(1)) + "%)</span></span>" +
+                "</div>";
+              }).join("") +
+              (extraCount > 0 ? ("<div class=\"muted text-[10px]\">" + esc(tr("tokenBreakdownMore", { n: extraCount })) + "</div>") : "") +
+            "</div>")
+          : "";
+        return "<div class=\"subcard space-y-1\">" +
+          "<div class=\"flex items-center justify-between gap-2 text-[11px]\">" +
+            "<span class=\"inline-flex items-center gap-1.5 font-medium min-w-0\">" +
+              "<span class=\"inline-block w-2 h-2 rounded-full shrink-0\" style=\"background-color: " + g.color + "\"></span>" +
+              "<span class=\"truncate\" title=\"" + esc(g.name) + "\">" + esc(g.name) + "</span>" +
+            "</span>" +
+            "<span class=\"tabular-nums shrink-0 font-medium\">" + esc(fmtCompact(g.tokens)) + " <span class=\"muted\">(" + esc(pct.toFixed(1)) + "%)</span></span>" +
+          "</div>" +
+          childrenHtml +
+        "</div>";
+      }).join("");
+    }
+    function renderSubagents(sub, sessionCostUsd) {
+      const section = document.getElementById("subagentsSection");
+      const listEl = document.getElementById("subagentsList");
+      if (!sub || !Number(sub.count)) {
+        section.style.display = "none";
+        listEl.innerHTML = "";
+        return;
+      }
+      section.style.display = "";
+      const count = Number(sub.count || 0);
+      const runningCount = Number(sub.runningCount || 0);
+      document.getElementById("subagentsCountBadge").textContent =
+        count === 1 ? tr("subagentsCountOne") : tr("subagentsCount", { n: count });
+      const runBadge = document.getElementById("subagentsRunningBadge");
+      if (runningCount > 0) {
+        runBadge.textContent = tr("subagentsRunning", { n: runningCount });
+        runBadge.style.display = "";
+      } else {
+        runBadge.textContent = "";
+        runBadge.style.display = "none";
+      }
+      const subTokens = Number(sub.totalTokens || 0);
+      const subCost = Number(sub.totalCostUsd || 0);
+      const subSaved = Number(sub.savedByCacheUsd || 0);
+      const metaEl = document.getElementById("subagentsMetaText");
+      metaEl.textContent = tr("subagentsSummaryMeta", {
+        tokens: fmtCompact(subTokens),
+        cost: fmtUsd(subCost),
+      });
+      metaEl.title = subSaved > 0 ? tr("saved", { n: fmtUsd(subSaved) }) : "";
+      document.getElementById("subagentsCombinedCost").textContent =
+        fmtUsd(Number(sessionCostUsd || 0) + subCost);
+
+      const items = Array.isArray(sub.items) ? sub.items : [];
+      document.getElementById("subagentsDetails").style.display = items.length > 0 ? "" : "none";
+      listEl.innerHTML = items.map(function(item) {
+        const cid = String((item && item.conversationId) || "");
+        const title = String((item && item.title) || "").trim() || cid.slice(0, 8);
+        const rawModel = String((item && item.model) || "");
+        const modelText = rawModel ? formatDisplayModel(shortModel(rawModel)) : "";
+        const runState = String((item && item.runState) || "");
+        const isRunning = runState === "RUN_STATE_RUNNING";
+        const isCancelling = runState === "RUN_STATE_CANCELLING";
+        const dotCls = isRunning
+          ? "bg-emerald-400 pulse-dot is-running"
+          : (isCancelling ? "bg-amber-400" : "bg-slate-400");
+        const turnLabel = tr("subagentsRowMeta", { turns: Number((item && item.turnCount) || 0) });
+        const subParts = [cid.slice(0, 8)];
+        if (modelText) subParts.push(modelText);
+        subParts.push(turnLabel);
+        return "<button type=\"button\" class=\"subagent-row cursor-pointer\" data-conv-id=\"" + esc(cid) + "\" title=\"" + esc(tr("subagentsRowClickTitle")) + "\">" +
+          "<div class=\"flex items-center gap-2 min-w-0 flex-1\">" +
+            "<span class=\"inline-block w-2 h-2 rounded-full shrink-0 " + dotCls + "\"></span>" +
+            "<div class=\"min-w-0 flex-1\">" +
+              "<div class=\"font-medium text-xs truncate\">" + esc(title) + "</div>" +
+              "<div class=\"muted text-[10.5px] truncate\">" + esc(subParts.join(" · ")) + "</div>" +
+            "</div>" +
+          "</div>" +
+          "<div class=\"shrink-0 text-right tabular-nums\">" +
+            "<div class=\"font-semibold text-xs text-emerald-400\">" + esc(fmtUsd((item && item.costUsd) || 0)) + "</div>" +
+            "<div class=\"muted text-[10.5px]\">" + esc(fmtCompact((item && item.totalTokens) || 0)) + "</div>" +
+          "</div>" +
+        "</button>";
+      }).join("");
     }
     const EFFORT_TAIL_RE = /\s*\((?:minimal|low|medium|med|high|max|xhigh|extra(?:\s+high)?|thinking|fast|standard|none|auto)\)\s*$/i;
     const PLACEHOLDER_MODEL_RE = /^MODEL_PLACEHOLDER_(.+)$/i;
@@ -783,17 +1145,33 @@
     function renderData(data) {
       const s = data.summary || {};
       const list = data.recentConversations || [];
-      const currentOptions = Array.from(convSelect.options).map(function(o) { return o.value; }).join(",");
-      const nextOptions = list.map(function(x) { return x.conversationId; }).join(",");
+      const convOptionRows = list.map(function(x) {
+        const cid = String(x.conversationId || "");
+        const cleanTitle = typeof x.title === "string" ? x.title.replace(/\s+/g, " ").trim() : "";
+        const surf = String(x.surface || "antigravity").replace("antigravity", "agy");
+        const label = (cleanTitle ? cleanTitle.slice(0, 28) + " · " : "") + cid.slice(0, 8) + " (" + surf + ")";
+        return { id: cid, title: cleanTitle || cid, label: label };
+      });
+      const currentOptions = Array.from(convSelect.options).map(function(o) { return o.value + "\t" + o.textContent; }).join("\n");
+      const nextOptions = convOptionRows.map(function(r) { return r.id + "\t" + r.label; }).join("\n");
       if (currentOptions !== nextOptions) {
-        convSelect.innerHTML = list.map(function(x) {
-          return "<option value=\"" + esc(x.conversationId) + "\">" + esc(x.conversationId.slice(0, 8)) + " (" + esc(x.surface.replace("antigravity", "agy")) + ")</option>";
+        convSelect.innerHTML = convOptionRows.map(function(r) {
+          return "<option value=\"" + esc(r.id) + "\" title=\"" + esc(r.title) + "\">" + esc(r.label) + "</option>";
         }).join("");
       }
       if (data.conversationId) {
         convSelect.value = data.conversationId;
         if (!selectedConvId) selectedConvId = data.conversationId;
       }
+
+      const liveDot = document.getElementById("liveDot");
+      const runState = String(data.runState || "");
+      liveDot.classList.toggle("is-running", runState === "RUN_STATE_RUNNING");
+      liveDot.classList.toggle("bg-amber-400", runState === "RUN_STATE_CANCELLING");
+      liveDot.classList.toggle("bg-emerald-400", runState !== "RUN_STATE_CANCELLING");
+      liveDot.title = runState === "RUN_STATE_RUNNING"
+        ? tr("runStateRunning")
+        : (runState === "RUN_STATE_CANCELLING" ? tr("runStateCancelling") : tr("runStateIdle"));
 
       const modelBadge = document.getElementById("modelBadge");
       modelBadge.textContent = formatDisplayModel(data.model || "Gemini");
@@ -804,18 +1182,58 @@
       srcBadge.className = "px-1.5 py-0.5 rounded text-[11px] border shrink-0 " +
         (data.rpcConnected ? "border-emerald-500/40 text-emerald-400" : "border-amber-500/40 text-amber-400");
 
+      const quotaBadge = document.getElementById("quotaBadge");
+      const hasQuota = data.quota && Number.isFinite(Number(data.quota.remainingFraction));
+      if (hasQuota) {
+        const qPct = Math.max(0, Math.min(100, Math.round(Number(data.quota.remainingFraction) * 100)));
+        const qLevel = qPct > 30 ? "emerald" : (qPct > 20 ? "amber" : "rose");
+        quotaBadge.className = "px-1.5 py-0.5 rounded text-[11px] font-medium border shrink-0 bg-" +
+          qLevel + "-500/15 text-" + qLevel + "-400 border-" + qLevel + "-500/30";
+        quotaBadge.textContent = tr("quotaBadge", { n: qPct });
+        const resetFmt = formatResetTime(data.quota.resetTime);
+        quotaBadge.title = resetFmt ? tr("quotaResetAt", { t: resetFmt }) : tr("quotaRemainingTitle");
+        quotaBadge.style.display = "";
+      } else {
+        quotaBadge.textContent = "";
+        quotaBadge.title = "";
+        quotaBadge.style.display = "none";
+      }
+
       const maxPhys = Number(s.maxContext || 1048576);
       const compLimit = Number(s.compactionMaxContext || 256000);
-      const isEstCompaction = s.compactionLimitSource !== "rpc";
-      const compTooltip = isEstCompaction
-        ? tr(s.compactionLimitFallbackReason === "missing_rpc_limit" ? "compEstMissingRpcTitle" : "compEstNoRpcTitle")
-        : tr("compRpcTitle");
+      const compSource = s.compactionLimitSource || "fallback";
+      const isRpcCompaction = compSource === "rpc";
+      const isOverrideCompaction = compSource === "override";
+      const isEstCompaction = !isRpcCompaction && !isOverrideCompaction;
+      const compTooltip = isOverrideCompaction
+        ? tr("compOverrideTitle")
+        : (isEstCompaction
+          ? tr(s.compactionLimitFallbackReason === "missing_rpc_limit" ? "compEstMissingRpcTitle" : "compEstNoRpcTitle")
+          : tr("compRpcTitle"));
       const pct = Number(s.contextUsedPct || 0);
       const compPct = Number(s.compactionUsedPct || 0);
 
+      const nextTabTitle = Number(s.turnCount || 0) > 0
+        ? ((compPct > 85 ? "⚠ " : "") + "Context " + Math.round(compPct) + "%")
+        : null;
+      if (nextTabTitle !== lastTabTitle) {
+        lastTabTitle = nextTabTitle;
+        window.sidecar?.ui?.setTabTitle?.(nextTabTitle);
+      }
+
       const compSourceBadge = document.getElementById("compSourceBadge");
-      compSourceBadge.textContent = isEstCompaction ? tr("compEstBadge") : "";
-      compSourceBadge.title = isEstCompaction ? compTooltip : "";
+      if (isOverrideCompaction) {
+        compSourceBadge.className = "px-1.5 py-0.5 rounded bg-sky-500/10 text-sky-400 border border-sky-500/30 text-[10px]";
+        compSourceBadge.textContent = tr("compOverrideBadge");
+        compSourceBadge.title = compTooltip;
+      } else if (isEstCompaction) {
+        compSourceBadge.className = "px-1.5 py-0.5 rounded bg-amber-500/15 text-amber-400 border border-amber-500/30 text-[10px]";
+        compSourceBadge.textContent = tr("compEstBadge");
+        compSourceBadge.title = compTooltip;
+      } else {
+        compSourceBadge.textContent = "";
+        compSourceBadge.title = "";
+      }
 
       document.getElementById("ctxTokens").textContent =
         fmtCompact(maxPhys) + " · " + pct.toFixed(1) + "%";
@@ -848,6 +1266,8 @@
       const cpCount = Number(s.checkpointCount || 0);
       document.getElementById("turnCountBadge").textContent =
         tr("turnCount", { n: s.turnCount || 0 }) + (cpCount > 0 ? tr("compactedCount", { n: cpCount }) : "");
+
+      renderTokenBreakdown(data.tokenBreakdown);
 
       const hitRate = Number(s.lastCacheHitRate || 0);
       document.getElementById("cacheRate").textContent = hitRate.toFixed(1) + "%";
@@ -935,6 +1355,7 @@
       convTitle.title = data.title || "";
       document.getElementById("updatedTime").textContent = new Date().toLocaleTimeString();
 
+      renderSubagents(data.subagents, s.totalCostUsd);
       renderModelStats(data.modelStats || []);
       renderChart(data.turns || []);
 

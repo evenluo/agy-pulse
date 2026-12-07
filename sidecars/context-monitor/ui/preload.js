@@ -9,16 +9,65 @@
   });
 
   if (!window.sidecar) {
-    const params = new URLSearchParams(window.location.search);
-    const token = params.get("token") || "";
-    const conversationId = params.get("conversationId") || "";
+    const injected =
+      typeof window.__ANTIGRAVITY_SIDECAR_CONFIG__ === "object" &&
+      window.__ANTIGRAVITY_SIDECAR_CONFIG__ !== null
+        ? window.__ANTIGRAVITY_SIDECAR_CONFIG__
+        : null;
+    const rawSearch =
+      typeof window.__ANTIGRAVITY_SIDECAR_SEARCH__ === "string" &&
+      window.__ANTIGRAVITY_SIDECAR_SEARCH__
+        ? window.__ANTIGRAVITY_SIDECAR_SEARCH__
+        : window.location.search || "";
+    const search =
+      rawSearch && !rawSearch.startsWith("?") ? "?" + rawSearch : rawSearch;
+    const params = new URLSearchParams(search);
+    const token =
+      (injected && typeof injected.token === "string" ? injected.token : null) ??
+      params.get("token") ??
+      "";
+    const conversationId =
+      (injected && typeof injected.conversationId === "string"
+        ? injected.conversationId
+        : null) ??
+      params.get("conversationId") ??
+      "";
     let workspaceUris = [];
+    let hasInitialWorkspace = false;
+    const workspaceListeners = new Set();
+
+    function areUriArraysEqual(a, b) {
+      if (a.length !== b.length) return false;
+      for (let i = 0; i < a.length; i++) {
+        if (a[i] !== b[i]) return false;
+      }
+      return true;
+    }
+
+    function notifyWorkspaceListener(listener) {
+      try {
+        listener([...workspaceUris]);
+      } catch (err) {
+        console.error("workspace-change listener failed:", err);
+      }
+    }
 
     window.addEventListener("message", function(event) {
-      if (event.data && event.data.type === "workspace-change" && event.data.payload) {
-        workspaceUris = Array.isArray(event.data.payload.workspaceUris)
-          ? [...event.data.payload.workspaceUris]
+      if (event.data && event.data.type === "workspace-change") {
+        const payload = event.data.payload || {};
+        const nextWorkspaceUris = Array.isArray(payload.workspaceUris)
+          ? [...payload.workspaceUris]
           : [];
+        const isFirstPush = !hasInitialWorkspace;
+        const hasChanged =
+          isFirstPush || !areUriArraysEqual(workspaceUris, nextWorkspaceUris);
+        workspaceUris = nextWorkspaceUris;
+        hasInitialWorkspace = true;
+        if (hasChanged) {
+          for (const listener of workspaceListeners) {
+            notifyWorkspaceListener(listener);
+          }
+        }
       }
     });
 
@@ -36,6 +85,22 @@
       getWorkspaceUris: async function() {
         return [...workspaceUris];
       },
+      onWorkspaceChange: function(listener) {
+        if (typeof listener !== "function") {
+          return function() {};
+        }
+        workspaceListeners.add(listener);
+        if (hasInitialWorkspace) {
+          queueMicrotask(function() {
+            if (workspaceListeners.has(listener)) {
+              notifyWorkspaceListener(listener);
+            }
+          });
+        }
+        return function() {
+          workspaceListeners.delete(listener);
+        };
+      },
       ui: {
         toggleAuxPane: function(request) {
           if (window.parent && window.parent !== window) {
@@ -49,6 +114,17 @@
                 ? { conversationId: convId, ...options }
                 : { conversationId: convId };
             window.parent.postMessage({ type: "toggle-conversation", payload }, "*");
+          }
+        },
+        setTabTitle: function(title) {
+          if (window.parent && window.parent !== window) {
+            window.parent.postMessage(
+              {
+                type: "set-tab-title",
+                payload: { title: typeof title === "string" ? title : null },
+              },
+              "*"
+            );
           }
         },
       },
