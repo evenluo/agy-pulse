@@ -4,6 +4,7 @@ import { mkdtempSync, readFileSync, rmSync } from 'node:fs';
 import { request } from 'node:http';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import vm from 'node:vm';
 
 import { server } from '../sidecars/context-monitor/server.mjs';
 
@@ -51,9 +52,101 @@ describe('Offline UI & HTTP Server', () => {
     assert.ok(HTML_PAGE.includes('MODEL_PLACEHOLDER_'));
     assert.ok(HTML_PAGE.includes('id="compSourceBadge"'));
     assert.ok(HTML_PAGE.includes('compactionLimitSource'));
+    assert.ok(HTML_PAGE.includes('id="tokenBreakdownSection"'));
+    assert.ok(HTML_PAGE.includes('setTabTitle'));
+    assert.ok(HTML_PAGE.includes('id="quotaBadge"'));
+    assert.ok(HTML_PAGE.includes('id="subagentsSection"'));
+    assert.ok(HTML_PAGE.includes('subagents'));
+    assert.ok(HTML_PAGE.includes('override'));
+    assert.ok(HTML_PAGE.includes('AGY_CLI_AUTO_COMPACT_OVERRIDE'));
+    assert.ok(HTML_PAGE.includes('RUN_STATE_RUNNING'));
+    assert.ok(HTML_PAGE.includes('prefers-reduced-motion'));
     const preload = readUi('preload.js');
+    assert.doesNotMatch(preload, /https?:/i);
     assert.ok(preload.includes('theme-change'));
     assert.ok(preload.includes('window.sidecar'));
+    assert.ok(preload.includes('__ANTIGRAVITY_SIDECAR_CONFIG__'));
+    assert.ok(preload.includes('__ANTIGRAVITY_SIDECAR_SEARCH__'));
+    assert.ok(preload.includes('onWorkspaceChange'));
+    assert.ok(preload.includes('setTabTitle'));
+    assert.ok(preload.includes('set-tab-title'));
+    const serverSrc = readFileSync(
+      new URL('../sidecars/context-monitor/server.mjs', import.meta.url),
+      'utf-8'
+    );
+    assert.ok(serverSrc.includes('discoveryCacheTtlMs: 5000'));
+  });
+
+  it('preload.js resolves host bootstrap globals, workspace subscriptions, and setTabTitle', async () => {
+    const preload = readUi('preload.js');
+    const listeners = new Map();
+    const posted = [];
+    const docStyle = new Map();
+    const windowObj = {
+      __ANTIGRAVITY_SIDECAR_CONFIG__: { token: 'cfg-tok', conversationId: 'conv-from-cfg' },
+      __ANTIGRAVITY_SIDECAR_SEARCH__: '?token=search-tok&conversationId=conv-from-search',
+      location: { search: '?token=url-tok&conversationId=conv-from-url' },
+      parent: {
+        postMessage(msg, targetOrigin) {
+          posted.push({ msg, targetOrigin });
+        },
+      },
+      addEventListener(type, fn) {
+        if (!listeners.has(type)) listeners.set(type, []);
+        listeners.get(type).push(fn);
+      },
+      fetch: async () => ({ ok: true }),
+    };
+    const context = {
+      window: windowObj,
+      document: { documentElement: { style: { setProperty: (k, v) => docStyle.set(k, v) } } },
+      URLSearchParams,
+      Headers,
+      console,
+      queueMicrotask,
+    };
+    vm.runInNewContext(preload, context);
+
+    assert.equal(windowObj.sidecar.conversationId, 'conv-from-cfg');
+    const seen = [];
+    const unsub = windowObj.sidecar.onWorkspaceChange((uris) => seen.push(uris));
+    for (const fn of listeners.get('message') || []) {
+      fn({ data: { type: 'workspace-change', payload: { workspaceUris: ['file:///repo'] } } });
+    }
+    assert.deepEqual(structuredClone(seen), [['file:///repo']]);
+
+    // Late subscriber receives initial workspace state asynchronously
+    const lateSeen = [];
+    windowObj.sidecar.onWorkspaceChange((uris) => lateSeen.push(uris));
+    await new Promise((r) => queueMicrotask(r));
+    assert.deepEqual(structuredClone(lateSeen), [['file:///repo']]);
+
+    unsub();
+    for (const fn of listeners.get('message') || []) {
+      fn({ data: { type: 'workspace-change', payload: { workspaceUris: ['file:///repo-2'] } } });
+    }
+    assert.equal(seen.length, 1);
+    assert.deepEqual(structuredClone(lateSeen), [['file:///repo'], ['file:///repo-2']]);
+
+    windowObj.sidecar.ui.setTabTitle('Context 42%');
+    windowObj.sidecar.ui.setTabTitle(null);
+    assert.deepEqual(structuredClone(posted), [
+      { msg: { type: 'set-tab-title', payload: { title: 'Context 42%' } }, targetOrigin: '*' },
+      { msg: { type: 'set-tab-title', payload: { title: null } }, targetOrigin: '*' },
+    ]);
+
+    const searchWin = {
+      __ANTIGRAVITY_SIDECAR_SEARCH__: 'token=from-search&conversationId=conv-search',
+      location: { search: '?token=from-loc&conversationId=conv-loc' },
+      parent: null,
+      addEventListener() {},
+      fetch: async () => ({ ok: true }),
+    };
+    vm.runInNewContext(preload, {
+      ...context,
+      window: searchWin,
+    });
+    assert.equal(searchWin.sidecar.conversationId, 'conv-search');
   });
 
   it('serves /, /preload.js, /api/metrics (with etag), and 404', async () => {
@@ -74,6 +167,10 @@ describe('Offline UI & HTTP Server', () => {
     assert.equal(json.summary.turnCount, 0);
     assert.equal(json.summary.compactionLimitSource, 'fallback');
     assert.equal(json.summary.compactionLimitFallbackReason, 'no_rpc');
+    assert.equal(json.runState, '');
+    assert.equal(json.quota, null);
+    assert.equal(json.subagents, null);
+    assert.equal(json.tokenBreakdown, null);
     assert.deepEqual(json.recentConversations, []);
 
     const unchangedRes = await fetch(`${baseUrl}/api/metrics?etag=${encodeURIComponent(json.etag)}`);
