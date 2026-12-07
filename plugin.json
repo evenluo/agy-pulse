@@ -1,15 +1,22 @@
 {
+  "$schema": "https://antigravity.google/schemas/v1/plugin.json",
   "name": "context-monitor",
   "displayName": "Context & TPS Monitor",
   "version": "0.4.1",
   "description": "Context window, prompt cache, cost at API list prices, and speed (TTFT, tokens/s) for the current Antigravity conversation.",
   "logo": "assets/logo.svg",
   "author": "evenluo",
+  "license": "MIT",
   "homepage": "https://github.com/evenluo/agy-pulse#readme",
-  "repository": {
-    "type": "git",
-    "url": "https://github.com/evenluo/agy-pulse.git"
-  },
+  "repository": "https://github.com/evenluo/agy-pulse",
+  "keywords": [
+    "antigravity",
+    "context-window",
+    "token-monitor",
+    "tps",
+    "ttft",
+    "prompt-caching"
+  ],
   "suggestedPrompts": [
     "Open Context & TPS Monitor panel",
     "打开 Context & TPS 监控面板",
