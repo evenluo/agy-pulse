@@ -16,6 +16,8 @@ import { PRICING_PROFILES, computeTurnCost, resolvePricingProfileKey } from './p
 const APP_DIRS = ['antigravity', 'antigravity-ide', 'antigravity-cli'];
 const TRANSCRIPT_CACHE_MAX = 64;
 const transcriptCache = new Map();
+const DISCOVERY_CACHE_MAX = 16;
+const discoveryCache = new Map();
 const PLACEHOLDER_MODEL_ID_RE = /^MODEL_PLACEHOLDER_/i;
 
 export function isOpaquePlaceholderModelId(id) {
@@ -28,6 +30,10 @@ export function firstNonEmptyModelName(...candidates) {
     if (s) return s;
   }
   return '';
+}
+
+function firstNonEmpty(...candidates) {
+  return firstNonEmptyModelName(...candidates);
 }
 
 export function firstConcreteModelName(...candidates) {
@@ -48,6 +54,29 @@ function firstPlaceholderModelId(...candidates) {
 
 function realPath(p) {
   return existsSync(p) ? realpathSync(p) : resolve(p);
+}
+
+const isMain = Boolean(
+  process.argv[1] && realPath(process.argv[1]) === realPath(fileURLToPath(import.meta.url))
+);
+const INITIAL_LS_ADDRESS = process.env.ANTIGRAVITY_LS_ADDRESS || '';
+const INITIAL_CSRF_TOKEN = process.env.ANTIGRAVITY_CSRF_TOKEN || '';
+const HAS_HOST_SESSION_ENV = Boolean(
+  process.env.ANTIGRAVITY_AGENT ||
+    process.env.ANTIGRAVITY_EXECUTABLE_DATA_DIR ||
+    process.env.ANTIGRAVITY_APP_DATA_DIR ||
+    process.env.ANTIGRAVITY_CONVERSATION_ID ||
+    process.env.ANTIGRAVITY_LS_VERSION
+);
+
+// Keep AGY_GEMINI_ROOT runs (tests and demo fixture) isolated from the host
+// Antigravity Language Server unless the test overrides LS env vars.
+function shouldIsolateFromHostLs() {
+  if (!process.env.AGY_GEMINI_ROOT || isMain) return false;
+  if (!HAS_HOST_SESSION_ENV) return false;
+  const curAddr = process.env.ANTIGRAVITY_LS_ADDRESS || '';
+  const curCsrf = process.env.ANTIGRAVITY_CSRF_TOKEN || '';
+  return curAddr === INITIAL_LS_ADDRESS && curCsrf === INITIAL_CSRF_TOKEN;
 }
 
 // Resolve the host's own ~/.gemini/<surface> dir when Antigravity runs this
@@ -116,6 +145,35 @@ function positiveTokenLimit(val) {
   return Number.isFinite(n) && n > 0 ? Math.trunc(n) : 0;
 }
 
+/**
+ * Parses an auto-compaction threshold override (`"700000"`, `"800K"`, `"0.5M"`, `"80%"`)
+ * and clamps valid positive results to `[1, maxContext]`. Returns `0` otherwise.
+ */
+export function parseAutoCompactOverride(rawValue, maxContext = DEFAULT_PHYSICAL_MAX_CONTEXT) {
+  if (rawValue === null || rawValue === undefined || typeof rawValue === 'boolean') return 0;
+  const s = String(rawValue).trim();
+  if (!s) return 0;
+  const cap = positiveTokenLimit(maxContext) || DEFAULT_PHYSICAL_MAX_CONTEXT;
+  let tokens = 0;
+  if (/^\d+$/.test(s)) {
+    tokens = Number(s);
+  } else {
+    const m = s.match(/^(\d+(?:\.\d+)?)\s*([km%])$/i);
+    if (!m) return 0;
+    const num = Number(m[1]);
+    if (!Number.isFinite(num) || num <= 0) return 0;
+    const unit = m[2].toLowerCase();
+    if (unit === '%') {
+      tokens = Math.trunc((cap * num) / 100);
+    } else {
+      const mult = unit === 'm' ? 1_000_000 : 1_000;
+      tokens = Math.trunc(Number((num * mult).toFixed(6)));
+    }
+  }
+  if (!Number.isFinite(tokens) || tokens <= 0) return 0;
+  return Math.min(cap, Math.max(1, Math.trunc(tokens)));
+}
+
 function compactionInheritanceFamily(turn) {
   const parts = [turn?.model, turn?.modelId]
     .map((s) => String(s || '').trim())
@@ -140,7 +198,10 @@ function isSameConcreteModel(a, b) {
   return sameId(a?.model, b?.model) || sameId(a?.modelId, b?.modelId);
 }
 
-function resolveCompactionLimit(turns, targetTurn, rpcConnected) {
+/**
+ * Resolves the effective compaction limit with precedence `rpc` -> `override` -> `fallback`.
+ */
+export function resolveCompactionLimit(turns, targetTurn, rpcConnected, overrideLimit = 0) {
   if (targetTurn) {
     for (let i = turns.length - 1; i >= 0; i--) {
       const t = turns[i];
@@ -157,6 +218,14 @@ function resolveCompactionLimit(turns, targetTurn, rpcConnected) {
         }
       }
     }
+  }
+  const cleanOverride = positiveTokenLimit(overrideLimit);
+  if (cleanOverride > 0) {
+    return {
+      limit: cleanOverride,
+      source: 'override',
+      fallbackReason: '',
+    };
   }
   return {
     limit: DEFAULT_COMPACTION_MAX_CONTEXT,
@@ -182,26 +251,41 @@ export function parseDurationSec(dur) {
   return parseFloat(s) || 0;
 }
 
-async function callLsRpc(method, body, timeoutMs = 2500) {
-  const lsAddr = process.env.ANTIGRAVITY_LS_ADDRESS || '';
-  const csrfToken = process.env.ANTIGRAVITY_CSRF_TOKEN || '';
-  if (!lsAddr || !csrfToken) return null;
-  const controller = new AbortController();
-  const timer = setTimeout(() => controller.abort(), timeoutMs);
+const ALLOWED_LS_HOSTS = new Set(['127.0.0.1', 'localhost', '[::1]']);
+
+function parseLoopbackLsBase(lsAddr) {
+  const raw = String(lsAddr || '').trim();
+  if (!raw) return '';
   try {
-    const res = await fetch(
-      `http://${lsAddr}/exa.language_server_pb.LanguageServerService/${method}`,
-      {
-        method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-          'x-codeium-csrf-token': csrfToken,
-        },
-        body: JSON.stringify(body || {}),
-        signal: controller.signal,
-      }
-    );
-    if (!res.ok) return null;
+    const url = new URL(`http://${raw}`);
+    if (url.username || url.password || url.search || url.hash) return '';
+    if (url.pathname && url.pathname !== '/') return '';
+    if (!ALLOWED_LS_HOSTS.has(url.hostname.toLowerCase())) return '';
+    return `http://${url.host}`;
+  } catch {
+    return '';
+  }
+}
+
+async function postLsRpc(service, method, extraHeaders, body, timeoutMs) {
+  if (shouldIsolateFromHostLs()) return null;
+  const base = parseLoopbackLsBase(process.env.ANTIGRAVITY_LS_ADDRESS || '');
+  const csrfToken = process.env.ANTIGRAVITY_CSRF_TOKEN || '';
+  if (!base || !csrfToken) return null;
+  const controller = new AbortController();
+  const effectiveTimeout = Number(timeoutMs) > 0 ? Number(timeoutMs) : 1500;
+  const timer = setTimeout(() => controller.abort(), effectiveTimeout);
+  try {
+    const res = await fetch(`${base}/${service}/${method}`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        ...extraHeaders,
+      },
+      body: JSON.stringify(body || {}),
+      signal: controller.signal,
+    });
+    if (res.status !== 200) return null;
     return await res.json();
   } catch {
     return null;
@@ -210,28 +294,59 @@ async function callLsRpc(method, body, timeoutMs = 2500) {
   }
 }
 
+async function callLsRpc(method, body, timeoutMs = 2500) {
+  const csrfToken = process.env.ANTIGRAVITY_CSRF_TOKEN || '';
+  return postLsRpc(
+    'exa.language_server_pb.LanguageServerService',
+    method,
+    { 'x-codeium-csrf-token': csrfToken },
+    body,
+    timeoutMs
+  );
+}
+
+/**
+ * Calls `product.v1.ConversationService` over loopback HTTP using Connect-RPC headers.
+ */
+export async function callConversationRpc(method, body, timeoutMs = 1500) {
+  const csrfToken = process.env.ANTIGRAVITY_CSRF_TOKEN || '';
+  return postLsRpc(
+    'product.v1.ConversationService',
+    method,
+    {
+      'Connect-Protocol-Version': '1',
+      'x-antigravity-csrf-token': csrfToken,
+    },
+    body,
+    timeoutMs
+  );
+}
+
 const LS_CATALOG_CACHE_MAX = 8;
-const LS_CATALOG_TTL_MS = 5 * 60_000;
+const LS_CATALOG_TTL_MS = 60_000;
 const LS_CATALOG_EMPTY_TTL_MS = 30_000;
 const lsModelCatalogCache = new Map();
 const LS_METADATA_BODY = {
   metadata: { ideName: 'antigravity', extensionName: 'antigravity', locale: 'en' },
 };
 
-function extractModelLabelsFromPayload(payload) {
-  const map = new Map();
-  if (!payload || typeof payload !== 'object') return map;
+function getClientModelConfigs(payload) {
+  if (!payload || typeof payload !== 'object') return [];
   const configs =
     payload.clientModelConfigs ||
     payload.cascadeModelConfigData?.clientModelConfigs ||
     payload.userStatus?.cascadeModelConfigData?.clientModelConfigs ||
     [];
-  if (!Array.isArray(configs)) return map;
-  for (const cfg of configs) {
+  return Array.isArray(configs) ? configs : [];
+}
+
+export function extractModelLabelsFromPayload(payload) {
+  const map = new Map();
+  for (const cfg of getClientModelConfigs(payload)) {
     if (!cfg || typeof cfg !== 'object') continue;
     const label = String(cfg.label || cfg.displayName || '').trim();
     if (!label || isOpaquePlaceholderModelId(label)) continue;
-    for (const key of [cfg.modelOrAlias?.model, cfg.modelOrAlias?.alias, cfg.model]) {
+    for (const key of [cfg.modelOrAlias?.model, cfg.modelOrAlias?.alias, cfg.modelId, cfg.model]) {
       const k = String(key || '').trim();
       if (k && !map.has(k)) {
         map.set(k, label);
@@ -241,39 +356,147 @@ function extractModelLabelsFromPayload(payload) {
   return map;
 }
 
-async function fetchLsModelCatalog(timeoutMs = 1000) {
-  const lsAddr = process.env.ANTIGRAVITY_LS_ADDRESS || '';
-  const csrfToken = process.env.ANTIGRAVITY_CSRF_TOKEN || '';
-  if (!lsAddr || !csrfToken) return new Map();
-
-  const cacheKey = `${lsAddr}|${csrfToken}`;
-  const now = Date.now();
-  const cached = lsModelCatalogCache.get(cacheKey);
-  if (cached && cached.expiresAt > now) {
-    lsModelCatalogCache.delete(cacheKey);
-    lsModelCatalogCache.set(cacheKey, cached);
-    return cached.map;
+/**
+ * Extracts per-model quota metadata from a `GetUserStatus` / model catalog payload.
+ */
+export function extractModelQuotasFromPayload(payload) {
+  const map = new Map();
+  for (const cfg of getClientModelConfigs(payload)) {
+    if (!cfg || typeof cfg !== 'object') continue;
+    const q = cfg.quotaInfo;
+    if (!q || typeof q !== 'object') continue;
+    const rawFraction = q.remainingFraction;
+    if (
+      rawFraction === null ||
+      rawFraction === undefined ||
+      rawFraction === '' ||
+      typeof rawFraction === 'boolean'
+    ) {
+      continue;
+    }
+    const remainingFraction = Number(rawFraction);
+    if (!Number.isFinite(remainingFraction)) continue;
+    const entry = {
+      remainingFraction,
+      resetTime: String(q.resetTime || '').trim(),
+    };
+    for (const key of [
+      cfg.modelOrAlias?.model,
+      cfg.modelOrAlias?.alias,
+      cfg.modelId,
+      cfg.model,
+      cfg.label,
+      cfg.displayName,
+    ]) {
+      const k = String(key || '').trim();
+      if (k && !map.has(k)) {
+        map.set(k, entry);
+      }
+    }
   }
+  return map;
+}
 
-  const rpcTimeout = Math.min(Number(timeoutMs) || 1000, 1000);
-  let map = extractModelLabelsFromPayload(
-    await callLsRpc('GetCommandModelConfigs', LS_METADATA_BODY, rpcTimeout)
-  );
-  if (map.size === 0) {
-    map = extractModelLabelsFromPayload(
-      await callLsRpc('GetUserStatus', LS_METADATA_BODY, rpcTimeout)
-    );
+function mergeMaps(target, incoming) {
+  for (const [k, v] of incoming) {
+    if (!target.has(k)) target.set(k, v);
   }
+}
 
+function storeLsCatalogCache(cacheKey, entry) {
   lsModelCatalogCache.delete(cacheKey);
   if (lsModelCatalogCache.size >= LS_CATALOG_CACHE_MAX) {
     lsModelCatalogCache.delete(lsModelCatalogCache.keys().next().value);
   }
+  const hasData = entry.labels.size > 0 || entry.quotas.size > 0;
   lsModelCatalogCache.set(cacheKey, {
-    map,
-    expiresAt: Date.now() + (map.size > 0 ? LS_CATALOG_TTL_MS : LS_CATALOG_EMPTY_TTL_MS),
+    ...entry,
+    expiresAt: Date.now() + (hasData ? LS_CATALOG_TTL_MS : LS_CATALOG_EMPTY_TTL_MS),
   });
-  return map;
+}
+
+async function fetchLsCatalog({ timeoutMs = 1000, preferUserStatus = false, needLabels = false } = {}) {
+  if (shouldIsolateFromHostLs()) {
+    return { labels: new Map(), quotas: new Map() };
+  }
+  const lsAddr = process.env.ANTIGRAVITY_LS_ADDRESS || '';
+  const csrfToken = process.env.ANTIGRAVITY_CSRF_TOKEN || '';
+  if (!parseLoopbackLsBase(lsAddr) || !csrfToken) {
+    return { labels: new Map(), quotas: new Map() };
+  }
+
+  const cacheKey = `${lsAddr}|${csrfToken}`;
+  const now = Date.now();
+  const cached = lsModelCatalogCache.get(cacheKey);
+  const validCache = cached && cached.expiresAt > now ? cached : null;
+  if (validCache) {
+    lsModelCatalogCache.delete(cacheKey);
+    lsModelCatalogCache.set(cacheKey, validCache);
+    const userStatusSatisfied = !preferUserStatus || validCache.checkedUserStatus;
+    const labelsSatisfied =
+      !needLabels || validCache.labels.size > 0 || (validCache.checkedCmdConfigs && validCache.checkedUserStatus);
+    if (userStatusSatisfied && labelsSatisfied) {
+      return { labels: validCache.labels, quotas: validCache.quotas };
+    }
+  }
+
+  const rpcTimeout = Math.min(Number(timeoutMs) || 1000, 1000);
+  const labels = new Map(validCache?.labels || []);
+  const quotas = new Map(validCache?.quotas || []);
+  let checkedUserStatus = Boolean(validCache?.checkedUserStatus);
+  let checkedCmdConfigs = Boolean(validCache?.checkedCmdConfigs);
+
+  if (preferUserStatus && !checkedUserStatus) {
+    const usPayload = await callLsRpc('GetUserStatus', LS_METADATA_BODY, rpcTimeout);
+    mergeMaps(labels, extractModelLabelsFromPayload(usPayload));
+    mergeMaps(quotas, extractModelQuotasFromPayload(usPayload));
+    checkedUserStatus = true;
+  }
+
+  if (needLabels && labels.size === 0) {
+    if (!checkedCmdConfigs) {
+      const cmdPayload = await callLsRpc('GetCommandModelConfigs', LS_METADATA_BODY, rpcTimeout);
+      mergeMaps(labels, extractModelLabelsFromPayload(cmdPayload));
+      mergeMaps(quotas, extractModelQuotasFromPayload(cmdPayload));
+      checkedCmdConfigs = true;
+    }
+    if (labels.size === 0 && !checkedUserStatus) {
+      const usPayload = await callLsRpc('GetUserStatus', LS_METADATA_BODY, rpcTimeout);
+      mergeMaps(labels, extractModelLabelsFromPayload(usPayload));
+      mergeMaps(quotas, extractModelQuotasFromPayload(usPayload));
+      checkedUserStatus = true;
+    }
+  }
+
+  storeLsCatalogCache(cacheKey, {
+    labels,
+    quotas,
+    checkedUserStatus,
+    checkedCmdConfigs,
+  });
+  return { labels, quotas };
+}
+
+function resolveActiveModelQuota(quotas, candidates) {
+  if (!quotas || quotas.size === 0) return null;
+  const keys = [];
+  for (const c of candidates) {
+    const k = String(c || '').trim();
+    if (k) keys.push(k);
+  }
+  for (const k of keys) {
+    if (quotas.has(k)) return quotas.get(k);
+  }
+  const lowerMap = new Map();
+  for (const [k, v] of quotas) {
+    const lk = k.toLowerCase();
+    if (!lowerMap.has(lk)) lowerMap.set(lk, v);
+  }
+  for (const k of keys) {
+    const match = lowerMap.get(k.toLowerCase());
+    if (match) return match;
+  }
+  return null;
 }
 
 export function discoverLocalTranscripts() {
@@ -317,8 +540,29 @@ export function discoverLocalTranscripts() {
   return items;
 }
 
+function discoverLocalTranscriptsCached(ttlMs) {
+  if (!(ttlMs > 0)) return discoverLocalTranscripts();
+  const geminiRoot = process.env.AGY_GEMINI_ROOT || join(homedir(), '.gemini');
+  const hostAppDataDir = resolveHostAppDataDir();
+  const cacheKey = `${geminiRoot}|${hostAppDataDir}`;
+  const now = Date.now();
+  const cached = discoveryCache.get(cacheKey);
+  if (cached && cached.expiresAt > now) {
+    discoveryCache.delete(cacheKey);
+    discoveryCache.set(cacheKey, cached);
+    return [...cached.items];
+  }
+  const items = discoverLocalTranscripts();
+  discoveryCache.delete(cacheKey);
+  if (discoveryCache.size >= DISCOVERY_CACHE_MAX) {
+    discoveryCache.delete(discoveryCache.keys().next().value);
+  }
+  discoveryCache.set(cacheKey, { items, expiresAt: now + ttlMs });
+  return [...items];
+}
+
 function findTranscriptById(convId) {
-  if (!convId) return null;
+  if (!convId || convId === '.' || convId === '..' || /[/\\]/.test(convId)) return null;
   const candidates = candidateBrainDirs().sort(
     (a, b) => Number(b.isHostSurface) - Number(a.isHostSurface)
   );
@@ -341,6 +585,23 @@ function findTranscriptById(convId) {
     }
   }
   return null;
+}
+
+function refreshTargetEntry(entry, convId) {
+  if (!entry) {
+    return convId ? findTranscriptById(convId) : null;
+  }
+  try {
+    const st = statSync(entry.transcriptPath);
+    return {
+      ...entry,
+      mtimeMs: st.mtimeMs,
+      size: st.size,
+      updatedAt: st.mtime.toISOString(),
+    };
+  } catch {
+    return convId ? findTranscriptById(convId) : null;
+  }
 }
 
 function parseTranscriptRaw(transcriptPath) {
@@ -768,13 +1029,216 @@ function applySessionModelCollapse(turns) {
   }
 }
 
+function applyCatalogLabelsToTurns(turns, labels) {
+  if (!labels || labels.size === 0) return false;
+  let updated = false;
+  for (const t of turns) {
+    if (!isOpaquePlaceholderModelId(t.model) && !t._displayFromSlug) continue;
+    const candidates = [
+      t._placeholderModelId,
+      isOpaquePlaceholderModelId(t.model) ? t.model : '',
+      t.modelId,
+    ];
+    for (const key of candidates) {
+      const k = String(key || '').trim();
+      const label = k ? labels.get(k) : '';
+      if (label && !isOpaquePlaceholderModelId(label)) {
+        t.model = label;
+        t._displayFromSlug = false;
+        updated = true;
+        break;
+      }
+    }
+  }
+  return updated;
+}
+
+function computeTurnBilling(turn, requestedPricing) {
+  const hasConcreteDisplay = Boolean(
+    turn.model && turn.model !== 'Gemini' && !isOpaquePlaceholderModelId(turn.model)
+  );
+  const includeId = turn.modelId && (!hasConcreteDisplay || !/-worker\b/i.test(turn.modelId));
+  const pricingLookup = includeId ? `${turn.model || ''} ${turn.modelId}` : turn.model || '';
+  const turnPricingKey = resolvePricingProfileKey(pricingLookup, requestedPricing);
+  const turnProfile = PRICING_PROFILES[turnPricingKey] || PRICING_PROFILES.gemini_3_1_pro;
+  return {
+    pricingProfileKey: turnPricingKey,
+    pricingProfileLabel: turnProfile.shortLabel,
+    pricingProfileFullLabel: turnProfile.label,
+    ...computeTurnCost(turn, turnProfile),
+  };
+}
+
+function unwrapConversation(res) {
+  if (!res || typeof res !== 'object') return null;
+  if (res.conversation && typeof res.conversation === 'object') return res.conversation;
+  return res;
+}
+
+function extractConversationInfo(res) {
+  const conv = unwrapConversation(res);
+  if (!conv) {
+    return { id: '', title: '', runState: '', parentConversationId: '', updateTime: '' };
+  }
+  const title = firstNonEmpty(conv.annotations?.title, conv.state?.summary)
+    .replace(/\s+/g, ' ')
+    .trim();
+  return {
+    id: firstNonEmpty(conv.conversationId, conv.id),
+    title,
+    runState: String(conv.state?.runState || '').trim(),
+    parentConversationId: String(conv.metadata?.parentConversationId || '').trim(),
+    updateTime: firstNonEmpty(
+      conv.state?.updateTime,
+      conv.updateTime,
+      conv.metadata?.updateTime,
+      conv.updatedAt
+    ),
+  };
+}
+
+function buildRpcRecentMap(listRes) {
+  const map = new Map();
+  const list = Array.isArray(listRes?.conversations) ? listRes.conversations : [];
+  for (const raw of list) {
+    const info = extractConversationInfo(raw);
+    if (!info.id) continue;
+    map.set(info.id, {
+      title: info.title,
+      runState: info.runState,
+      updateTime: info.updateTime,
+    });
+  }
+  return map;
+}
+
+function mergeRecentConversations(localList, rpcRecentMap) {
+  const hostAppDataDir = resolveHostAppDataDir();
+  const defaultRpcSurface = hostAppDataDir ? basename(hostAppDataDir) : 'antigravity';
+  const merged = [];
+  const seenIds = new Set();
+
+  for (const item of localList) {
+    seenIds.add(item.conversationId);
+    const rpcInfo = rpcRecentMap.get(item.conversationId);
+    const rpcMs = rpcInfo?.updateTime ? Date.parse(rpcInfo.updateTime) : NaN;
+    const sortMs = !Number.isNaN(rpcMs) ? Math.max(item.mtimeMs, rpcMs) : item.mtimeMs;
+    const updatedAt =
+      !Number.isNaN(rpcMs) && rpcMs > item.mtimeMs ? rpcInfo.updateTime : item.updatedAt;
+    const entry = {
+      conversationId: item.conversationId,
+      surface: item.surface,
+      updatedAt,
+    };
+    if (rpcInfo?.title) entry.title = rpcInfo.title;
+    if (rpcInfo?.runState) entry.runState = rpcInfo.runState;
+    merged.push({ sortMs, entry });
+  }
+
+  for (const [cid, rpcInfo] of rpcRecentMap) {
+    if (seenIds.has(cid)) continue;
+    seenIds.add(cid);
+    const rpcMs = rpcInfo.updateTime ? Date.parse(rpcInfo.updateTime) : NaN;
+    const sortMs = !Number.isNaN(rpcMs) ? rpcMs : 0;
+    const updatedAt = !Number.isNaN(rpcMs) ? rpcInfo.updateTime : new Date(0).toISOString();
+    const entry = {
+      conversationId: cid,
+      surface: defaultRpcSurface,
+      updatedAt,
+    };
+    if (rpcInfo.title) entry.title = rpcInfo.title;
+    if (rpcInfo.runState) entry.runState = rpcInfo.runState;
+    merged.push({ sortMs, entry });
+  }
+
+  merged.sort((a, b) => b.sortMs - a.sortMs);
+  return merged.slice(0, 20).map((x) => x.entry);
+}
+
+function buildSubagentsRollup(childrenRes, parentConversationId, catalogLabels) {
+  const list = Array.isArray(childrenRes?.conversations) ? childrenRes.conversations : [];
+  if (list.length === 0) return null;
+
+  const items = [];
+  let runningCount = 0;
+  let totalTokens = 0;
+  let totalCostUsd = 0;
+  let totalNoCacheCostUsd = 0;
+
+  for (const rawChild of list) {
+    const info = extractConversationInfo(rawChild);
+    if (!info.id || info.id === parentConversationId) continue;
+    if (info.parentConversationId && info.parentConversationId !== parentConversationId) {
+      continue;
+    }
+
+    const childEntry = findTranscriptById(info.id);
+    const childTranscript = loadTranscriptMetrics(childEntry?.transcriptPath);
+    const childTurns = childTranscript.turns;
+    if (childTurns.length > 0) {
+      applySessionModelCollapse(childTurns);
+      if (applyCatalogLabelsToTurns(childTurns, catalogLabels)) {
+        applySessionModelCollapse(childTurns);
+      }
+    }
+
+    let childTokens = 0;
+    let childCostUsd = 0;
+    let childNoCacheCostUsd = 0;
+    for (const t of childTurns) {
+      const billing = computeTurnBilling(t, 'auto');
+      childTokens += t.totalInput + t.outTokens;
+      childCostUsd += billing.costUsd;
+      childNoCacheCostUsd += billing.noCacheTotalCostUsd;
+    }
+
+    const lastConcrete = [...childTurns]
+      .reverse()
+      .find((t) => t.model && !isOpaquePlaceholderModelId(t.model));
+    const childModel =
+      lastConcrete?.model ||
+      childTurns[childTurns.length - 1]?.model ||
+      childTranscript.detectedModel ||
+      '';
+
+    if (info.runState === 'RUN_STATE_RUNNING') runningCount++;
+    totalTokens += childTokens;
+    totalCostUsd += childCostUsd;
+    totalNoCacheCostUsd += childNoCacheCostUsd;
+
+    items.push({
+      conversationId: info.id,
+      title: info.title || childTranscript.firstUserPrompt || info.id.slice(0, 8),
+      runState: info.runState,
+      model: childModel,
+      turnCount: childTurns.length,
+      totalTokens: childTokens,
+      costUsd: childCostUsd,
+    });
+  }
+
+  if (items.length === 0) return null;
+  return {
+    count: items.length,
+    runningCount,
+    totalTokens,
+    totalCostUsd,
+    savedByCacheUsd: Math.max(0, totalNoCacheCostUsd - totalCostUsd),
+    items,
+  };
+}
+
 export async function getConversationMetrics(requestedConvId, requestedPricing, options = {}) {
   const includeRecent = options.includeRecent !== false;
+  const includeSubagents = options.includeSubagents !== false;
   const rpcTimeoutMs = Number(options.rpcTimeoutMs) || 2500;
+  const discoveryCacheTtlMs = Math.max(0, Number(options.discoveryCacheTtlMs) || 0);
   const explicitPath =
     options.transcriptPath && existsSync(options.transcriptPath) ? options.transcriptPath : '';
   const localList =
-    explicitPath || (!includeRecent && requestedConvId) ? [] : discoverLocalTranscripts();
+    explicitPath || (!includeRecent && requestedConvId)
+      ? []
+      : discoverLocalTranscriptsCached(discoveryCacheTtlMs);
 
   let targetEntry = null;
   if (explicitPath) {
@@ -795,27 +1259,63 @@ export async function getConversationMetrics(requestedConvId, requestedPricing, 
   } else if (requestedConvId) {
     // A requested conversation without a local transcript still gets RPC data;
     // it never falls back to another conversation's transcript.
-    targetEntry = !includeRecent
-      ? findTranscriptById(requestedConvId)
-      : localList.find((x) => x.conversationId === requestedConvId) || null;
+    const cachedMatch = includeRecent
+      ? localList.find((x) => x.conversationId === requestedConvId) || null
+      : null;
+    targetEntry = refreshTargetEntry(cachedMatch, requestedConvId);
   } else {
-    targetEntry = localList.find((x) => x.isHostSurface) || localList[0] || null;
+    const initialTarget = localList.find((x) => x.isHostSurface) || localList[0] || null;
+    targetEntry = refreshTargetEntry(initialTarget, initialTarget?.conversationId);
   }
 
   const conversationId = requestedConvId || targetEntry?.conversationId || '';
   const transcriptData = loadTranscriptMetrics(targetEntry?.transcriptPath, options.fallbackModel);
 
-  // Attempt RPC call to LanguageServerService for millisecond-level TTFT & streamingDuration
-  const rpcMeta = conversationId
-    ? await callLsRpc(
-        'GetCascadeTrajectoryGeneratorMetadata',
-        {
-          cascadeId: conversationId,
-          includeMessages: false,
-        },
-        rpcTimeoutMs
-      )
-    : null;
+  const hasLsEnv = Boolean(
+    !shouldIsolateFromHostLs() &&
+      parseLoopbackLsBase(process.env.ANTIGRAVITY_LS_ADDRESS || '') &&
+      process.env.ANTIGRAVITY_CSRF_TOKEN
+  );
+  const convRpcTimeoutMs = Math.min(rpcTimeoutMs, 1500);
+
+  // Run LS metadata, ConversationService, and UserStatus quota/catalog RPCs in parallel
+  const [rpcMeta, convRes, recentListRes, childrenListRes, initialCatalog] = await Promise.all([
+    hasLsEnv && conversationId
+      ? callLsRpc(
+          'GetCascadeTrajectoryGeneratorMetadata',
+          {
+            cascadeId: conversationId,
+            includeMessages: false,
+          },
+          rpcTimeoutMs
+        )
+      : null,
+    hasLsEnv && conversationId
+      ? callConversationRpc('GetConversation', { conversationId }, convRpcTimeoutMs)
+      : null,
+    hasLsEnv && includeRecent
+      ? callConversationRpc(
+          'ListConversations',
+          { pageSize: 20, includeArchived: false },
+          convRpcTimeoutMs
+        )
+      : null,
+    hasLsEnv && conversationId && includeSubagents
+      ? callConversationRpc(
+          'ListConversations',
+          { parentConversationId: conversationId, pageSize: 50, includeArchived: true },
+          convRpcTimeoutMs
+        )
+      : null,
+    hasLsEnv && includeRecent
+      ? fetchLsCatalog({
+          timeoutMs: Math.min(rpcTimeoutMs, 1000),
+          preferUserStatus: true,
+        })
+      : { labels: new Map(), quotas: new Map() },
+  ]);
+
+  const convInfo = extractConversationInfo(convRes);
 
   const rpcItems = (rpcMeta?.generatorMetadata || []).filter((m) => m && m.chatModel);
   const turns = [];
@@ -1070,36 +1570,21 @@ export async function getConversationMetrics(requestedConvId, requestedPricing, 
   applySessionModelCollapse(turns);
 
   // Stage B: lazy LS model catalog lookup only if any turn still has an unresolved placeholder or backend slug
+  let catalog = initialCatalog;
   const needsCatalog =
     rpcItems.length > 0 &&
     turns.some(
       (t) => isOpaquePlaceholderModelId(t.model) || (t._displayFromSlug && t._placeholderModelId)
     );
   if (needsCatalog) {
-    const catalog = await fetchLsModelCatalog(rpcTimeoutMs);
-    if (catalog.size > 0) {
-      let updatedFromCatalog = false;
-      for (const t of turns) {
-        if (!isOpaquePlaceholderModelId(t.model) && !t._displayFromSlug) continue;
-        const candidates = [
-          t._placeholderModelId,
-          isOpaquePlaceholderModelId(t.model) ? t.model : '',
-          t.modelId,
-        ];
-        for (const key of candidates) {
-          const k = String(key || '').trim();
-          const label = k ? catalog.get(k) : '';
-          if (label && !isOpaquePlaceholderModelId(label)) {
-            t.model = label;
-            t._displayFromSlug = false;
-            updatedFromCatalog = true;
-            break;
-          }
-        }
-      }
-      if (updatedFromCatalog) {
-        applySessionModelCollapse(turns);
-      }
+    if (catalog.labels.size === 0) {
+      catalog = await fetchLsCatalog({
+        timeoutMs: rpcTimeoutMs,
+        needLabels: true,
+      });
+    }
+    if (catalog.labels.size > 0 && applyCatalogLabelsToTurns(turns, catalog.labels)) {
+      applySessionModelCollapse(turns);
     }
   }
 
@@ -1111,6 +1596,8 @@ export async function getConversationMetrics(requestedConvId, requestedPricing, 
   } else if (turns.length > 0 && turns[turns.length - 1].model) {
     activeModel = turns[turns.length - 1].model;
   }
+  const activePlaceholderId =
+    (lastConcreteTurn || turns[turns.length - 1])?._placeholderModelId || '';
 
   for (const t of turns) {
     delete t._placeholderModelId;
@@ -1121,17 +1608,7 @@ export async function getConversationMetrics(requestedConvId, requestedPricing, 
 
   // Compute per-turn cost using each turn's own model pricing (when requestedPricing === 'auto')
   for (const t of turns) {
-    const hasConcreteDisplay = Boolean(
-      t.model && t.model !== 'Gemini' && !isOpaquePlaceholderModelId(t.model)
-    );
-    const includeId = t.modelId && (!hasConcreteDisplay || !/-worker\b/i.test(t.modelId));
-    const pricingLookup = includeId ? `${t.model || ''} ${t.modelId}` : t.model || '';
-    const turnPricingKey = resolvePricingProfileKey(pricingLookup, requestedPricing);
-    const turnProfile = PRICING_PROFILES[turnPricingKey] || PRICING_PROFILES.gemini_3_1_pro;
-    t.pricingProfileKey = turnPricingKey;
-    t.pricingProfileLabel = turnProfile.shortLabel;
-    t.pricingProfileFullLabel = turnProfile.label;
-    Object.assign(t, computeTurnCost(t, turnProfile));
+    Object.assign(t, computeTurnBilling(t, requestedPricing));
   }
 
   const lastTurn = turns[turns.length - 1] || null;
@@ -1150,14 +1627,29 @@ export async function getConversationMetrics(requestedConvId, requestedPricing, 
 
   const currentTurn = [...turns].reverse().find((t) => t.contextUsed > 0) || lastTurn;
   const rpcConnected = rpcItems.length > 0;
+  const rawOverride = options.autoCompactOverride ?? process.env.AGY_CLI_AUTO_COMPACT_OVERRIDE;
+  const overrideLimit = parseAutoCompactOverride(
+    rawOverride,
+    currentTurn?.maxContext || DEFAULT_PHYSICAL_MAX_CONTEXT
+  );
   for (let i = 0; i < turns.length; i++) {
     if (turns[i]._hostCompactionMaxContext === 0) {
-      const res = resolveCompactionLimit(turns.slice(0, i + 1), turns[i], rpcConnected);
+      const res = resolveCompactionLimit(
+        turns.slice(0, i + 1),
+        turns[i],
+        rpcConnected,
+        overrideLimit
+      );
       turns[i].compactionMaxContext = res.limit;
       turns[i].compactionLimitSource = res.source;
     }
   }
-  const resolvedCompaction = resolveCompactionLimit(turns, currentTurn, rpcConnected);
+  const resolvedCompaction = resolveCompactionLimit(
+    turns,
+    currentTurn,
+    rpcConnected,
+    overrideLimit
+  );
   for (const t of turns) {
     stripInternalTurnFields(t);
   }
@@ -1342,23 +1834,52 @@ export async function getConversationMetrics(requestedConvId, requestedPricing, 
   const compactionUsedPct = compactionMaxContext > 0 ? (contextUsed / compactionMaxContext) * 100 : 0;
 
   const summaryCheckpointCount = Math.max(transcriptData.checkpointCount || 0, maxRpcCheckpointIndex);
+  const title = convInfo.title || transcriptData.firstUserPrompt || conversationId.slice(0, 8);
+  const runState = convInfo.runState;
+  const quota = resolveActiveModelQuota(catalog.quotas, [
+    lastConcreteTurn?.modelId,
+    lastConcreteTurn?.model,
+    activeModel,
+    lastTurn?.modelId,
+    lastTurn?.model,
+    activePlaceholderId,
+  ]);
+  const subagents =
+    !convInfo.parentConversationId && includeSubagents
+      ? buildSubagentsRollup(childrenListRes, conversationId, catalog.labels)
+      : null;
+  const rpcRecentMap = buildRpcRecentMap(recentListRes);
+  const recentConversations = includeRecent
+    ? mergeRecentConversations(localList, rpcRecentMap)
+    : [];
+
   const lastStep = lastTurn
     ? `${lastTurn.stepIndex}:${lastTurn.totalInput}:${lastTurn.outTokens}:${lastTurn.e2eSec}`
     : '0';
   const topRecent = localList[0]
     ? `${localList[0].conversationId}:${Math.trunc(localList[0].mtimeMs)}`
     : '';
-  const etag = `v1:${conversationId}:${requestedPricing || 'auto'}:${pricingProfileKey}:${activeModel}:${modelStats.length}:${Math.trunc(targetEntry?.mtimeMs || 0)}:${targetEntry?.size || 0}:${rpcItems.length}:${summaryCheckpointCount}:${compactionMaxContext}:${compactionLimitSource}:${turns.length}:${lastStep}:${topRecent}`;
+  const recentTopEtag = recentConversations[0]
+    ? `${recentConversations[0].conversationId}:${recentConversations[0].updatedAt}:${encodeURIComponent(recentConversations[0].title || '')}:${recentConversations[0].runState || ''}`
+    : '';
+  const quotaEtag = quota ? `${quota.remainingFraction}` : '';
+  const subagentsEtag = subagents
+    ? `${subagents.count}:${subagents.runningCount}:${subagents.totalTokens}:${Math.round(subagents.totalCostUsd * 1e6)}`
+    : '0';
+  const etag = `v1:${conversationId}:${requestedPricing || 'auto'}:${pricingProfileKey}:${activeModel}:${modelStats.length}:${Math.trunc(targetEntry?.mtimeMs || 0)}:${targetEntry?.size || 0}:${rpcItems.length}:${summaryCheckpointCount}:${compactionMaxContext}:${compactionLimitSource}:${turns.length}:${lastStep}:${topRecent}:${recentTopEtag}:${runState}:${encodeURIComponent(title)}:${quotaEtag}:${subagentsEtag}`;
 
   return {
     etag,
     conversationId,
     surface: targetEntry?.surface || 'antigravity',
-    updatedAt: targetEntry?.updatedAt || new Date().toISOString(),
-    title: transcriptData.firstUserPrompt || conversationId.slice(0, 8),
+    updatedAt: targetEntry?.updatedAt || convInfo.updateTime || new Date().toISOString(),
+    title,
+    runState,
     model: activeModel || 'Gemini',
     detectedModel: rpcItems.length > 0 ? activeModel : transcriptData.detectedModel || '',
     rpcConnected,
+    quota,
+    subagents,
     summary: {
       turnCount: turns.length,
       modelCount: modelStats.length,
@@ -1424,13 +1945,7 @@ export async function getConversationMetrics(requestedConvId, requestedPricing, 
     modelStats,
     tokenBreakdown: latestTokenBreakdown,
     turns,
-    recentConversations: includeRecent
-      ? localList.slice(0, 20).map((item) => ({
-          conversationId: item.conversationId,
-          surface: item.surface,
-          updatedAt: item.updatedAt,
-        }))
-      : [],
+    recentConversations,
   };
 }
 
@@ -1448,11 +1963,17 @@ function fmtCostUsd(n) {
   return `$${v.toFixed(4)}`;
 }
 
-function formatMetricsSummaryText(m) {
+export function formatMetricsSummaryText(m) {
   const s = m.summary || {};
-  const isEstCompaction = s.compactionLimitSource !== 'rpc';
+  const compSource = s.compactionLimitSource || 'fallback';
+  const isEstCompaction = compSource === 'fallback';
   const compLimitLabel = `${isEstCompaction ? '~' : ''}${fmtCompactCount(s.compactionMaxContext)}`;
-  const compSuffix = isEstCompaction ? 'est. compaction limit' : 'compaction limit';
+  const compSuffix =
+    compSource === 'rpc'
+      ? 'compaction limit'
+      : compSource === 'override'
+        ? 'compaction override'
+        : 'est. compaction limit';
   const lines = [
     `Conversation: ${m.conversationId || 'unknown'} (${m.surface || 'antigravity'} · ${m.rpcConnected ? 'RPC' : 'Transcript'})`,
     `Model: ${m.model} (${s.pricingProfileLabel || s.pricingProfileKey})`,
@@ -1507,8 +2028,6 @@ function parseMetricsCliArgs(argv) {
   return opts;
 }
 
-const isMain =
-  process.argv[1] && realPath(process.argv[1]) === realPath(fileURLToPath(import.meta.url));
 if (isMain) {
   try {
     const opts = parseMetricsCliArgs(process.argv.slice(2));
