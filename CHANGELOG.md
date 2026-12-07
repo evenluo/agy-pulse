@@ -4,6 +4,13 @@ All notable changes to this project are documented here. The format follows [Kee
 
 ## [Unreleased]
 
+## [0.5.1] - 2026-12-08
+
+### Fixed
+
+- Added opt-in TTL caching and in-flight deduplication for Language Server and `ConversationService` RPCs in `metrics.mjs` (`listCacheTtlMs: 30000`, `convCacheTtlMs: 5000`, and `metaCacheTtlMs: 5000` in `server.mjs`, with immediate metadata cache invalidation when `transcript.jsonl` changes), preventing heavy `ListConversations` scans from running every 2 seconds or multiplying across open windows.
+- Replaced the unconditional 2-second `setInterval` in `ui/index.html` with sequential `setTimeout` scheduling, an in-flight guard (`inFlight` / queued refresh), collapsed-pane detection via `ResizeObserver` (`clientWidth`/`clientHeight` + `document.hidden`), and adaptive polling (`3s` while active, `10s` while idle, paused while collapsed/hidden).
+
 ## [0.5.0] - 2026-12-07
 
 ### Added
@@ -137,7 +144,8 @@ First release under the name agy-pulse. Upgrading from 0.1.0:
 
 - Initial release. Its commit message calls it v1.0.0; it was renumbered before any tag was published.
 
-[Unreleased]: https://github.com/evenluo/agy-pulse/compare/v0.5.0...HEAD
+[Unreleased]: https://github.com/evenluo/agy-pulse/compare/v0.5.1...HEAD
+[0.5.1]: https://github.com/evenluo/agy-pulse/compare/v0.5.0...v0.5.1
 [0.5.0]: https://github.com/evenluo/agy-pulse/compare/v0.4.1...v0.5.0
 [0.4.1]: https://github.com/evenluo/agy-pulse/compare/v0.4.0...v0.4.1
 [0.4.0]: https://github.com/evenluo/agy-pulse/compare/v0.3.0...v0.4.0
