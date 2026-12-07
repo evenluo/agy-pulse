@@ -2443,6 +2443,149 @@ describe('Transcript Parser & Multi-Model Aggregation', () => {
       rmSync(cacheRoot, { recursive: true, force: true });
     }
   });
+
+  it('caches and coalesces LS/ConversationService RPCs when TTLs are set and invalidates metadata on transcript change', async () => {
+    const cacheRoot = mkdtempSync(join(tmpdir(), 'agy-rpc-cache-'));
+    const prevRoot = process.env.AGY_GEMINI_ROOT;
+    const prevLsAddr = process.env.ANTIGRAVITY_LS_ADDRESS;
+    const prevCsrf = process.env.ANTIGRAVITY_CSRF_TOKEN;
+
+    const counts = {
+      meta: 0,
+      conv: 0,
+      listRecent: 0,
+      listChildren: 0,
+    };
+
+    const lsServer = createServer(async (req, res) => {
+      const chunks = [];
+      for await (const c of req) chunks.push(c);
+      let reqBody = {};
+      try {
+        reqBody = JSON.parse(Buffer.concat(chunks).toString('utf-8') || '{}');
+      } catch {
+        reqBody = {};
+      }
+      const url = req.url || '';
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+
+      if (url.endsWith('/GetCascadeTrajectoryGeneratorMetadata')) {
+        counts.meta++;
+        await new Promise((r) => setTimeout(r, 20));
+        res.end(
+          JSON.stringify({
+            generatorMetadata: [
+              {
+                stepIndices: [1],
+                chatModel: {
+                  modelDisplayName: 'Gemini 4 Neon (High)',
+                  usage: { inputTokens: 1000, cacheReadTokens: 2000, outputTokens: 100 },
+                },
+              },
+            ],
+          })
+        );
+        return;
+      }
+
+      if (url.endsWith('/GetConversation')) {
+        counts.conv++;
+        await new Promise((r) => setTimeout(r, 20));
+        res.end(
+          JSON.stringify({
+            conversationId: reqBody.conversationId,
+            annotations: { title: 'Cached Session' },
+            state: { runState: 'RUN_STATE_IDLE' },
+            metadata: {},
+          })
+        );
+        return;
+      }
+
+      if (url.endsWith('/ListConversations')) {
+        await new Promise((r) => setTimeout(r, 20));
+        if (reqBody.parentConversationId) {
+          counts.listChildren++;
+        } else {
+          counts.listRecent++;
+        }
+        res.end(JSON.stringify({ conversations: [] }));
+        return;
+      }
+
+      res.end(JSON.stringify({ clientModelConfigs: [] }));
+    });
+
+    await new Promise((r) => lsServer.listen(0, '127.0.0.1', r));
+
+    try {
+      process.env.AGY_GEMINI_ROOT = cacheRoot;
+      process.env.ANTIGRAVITY_LS_ADDRESS = `127.0.0.1:${lsServer.address().port}`;
+      process.env.ANTIGRAVITY_CSRF_TOKEN = 'test-csrf-rpc-cache';
+
+      const convDir = join(cacheRoot, 'antigravity', 'brain', 'conv-rpc-cache', '.system_generated', 'logs');
+      mkdirSync(convDir, { recursive: true });
+      const transcriptPath = join(convDir, 'transcript.jsonl');
+      const turn1 = JSON.stringify({
+        step_index: 1,
+        type: 'PLANNER_RESPONSE',
+        created_at: '2026-12-01T14:00:00Z',
+        model: 'Gemini 4 Neon (High)',
+        input_tokens: 1000,
+        cache_read_tokens: 2000,
+        output_tokens: 100,
+      });
+      writeFileSync(transcriptPath, `${turn1}\n`, 'utf-8');
+
+      const opts = {
+        discoveryCacheTtlMs: 5000,
+        listCacheTtlMs: 30000,
+        convCacheTtlMs: 5000,
+        metaCacheTtlMs: 5000,
+      };
+
+      // Concurrent polls coalesce in-flight RPCs
+      const [r1, r2] = await Promise.all([
+        getConversationMetrics('conv-rpc-cache', 'auto', opts),
+        getConversationMetrics('conv-rpc-cache', 'auto', opts),
+      ]);
+      assert.equal(r1.title, 'Cached Session');
+      assert.equal(r2.title, 'Cached Session');
+      assert.deepEqual(counts, { meta: 1, conv: 1, listRecent: 1, listChildren: 1 });
+
+      // Subsequent poll within TTL hits cache for all 4 RPCs
+      await getConversationMetrics('conv-rpc-cache', 'auto', opts);
+      assert.deepEqual(counts, { meta: 1, conv: 1, listRecent: 1, listChildren: 1 });
+
+      // Transcript update invalidates metadata immediately while keeping conv/list cached
+      const turn2 = JSON.stringify({
+        step_index: 2,
+        type: 'PLANNER_RESPONSE',
+        created_at: '2026-12-01T14:01:00Z',
+        model: 'Gemini 4 Neon (High)',
+        input_tokens: 1500,
+        cache_read_tokens: 3000,
+        output_tokens: 150,
+      });
+      writeFileSync(transcriptPath, `${turn1}\n${turn2}\n`, 'utf-8');
+
+      await getConversationMetrics('conv-rpc-cache', 'auto', opts);
+      assert.deepEqual(counts, { meta: 2, conv: 1, listRecent: 1, listChildren: 1 });
+
+      // Default options (TTLs = 0) bypass RPC cache completely
+      await getConversationMetrics('conv-rpc-cache', 'auto');
+      assert.deepEqual(counts, { meta: 3, conv: 2, listRecent: 2, listChildren: 2 });
+    } finally {
+      if (prevRoot === undefined) delete process.env.AGY_GEMINI_ROOT;
+      else process.env.AGY_GEMINI_ROOT = prevRoot;
+      if (prevLsAddr === undefined) delete process.env.ANTIGRAVITY_LS_ADDRESS;
+      else process.env.ANTIGRAVITY_LS_ADDRESS = prevLsAddr;
+      if (prevCsrf === undefined) delete process.env.ANTIGRAVITY_CSRF_TOKEN;
+      else process.env.ANTIGRAVITY_CSRF_TOKEN = prevCsrf;
+      await new Promise((r) => lsServer.close(r));
+      rmSync(cacheRoot, { recursive: true, force: true });
+    }
+  });
 });
 
 describe('CLI StatusLine Renderer (statusline.mjs)', () => {

@@ -18,6 +18,10 @@ const TRANSCRIPT_CACHE_MAX = 64;
 const transcriptCache = new Map();
 const DISCOVERY_CACHE_MAX = 16;
 const discoveryCache = new Map();
+const RPC_CACHE_MAX = 128;
+const RPC_NULL_MAX_TTL_MS = 5000;
+const rpcResponseCache = new Map();
+const rpcInFlight = new Map();
 const PLACEHOLDER_MODEL_ID_RE = /^MODEL_PLACEHOLDER_/i;
 
 export function isOpaquePlaceholderModelId(id) {
@@ -320,6 +324,41 @@ export async function callConversationRpc(method, body, timeoutMs = 1500) {
     body,
     timeoutMs
   );
+}
+
+/**
+ * Caches and coalesces in-flight LS/ConversationService RPC calls when `ttlMs > 0`.
+ */
+function cachedRpcCall(cacheKey, ttlMs, fetcher) {
+  if (!(ttlMs > 0)) return fetcher();
+  const now = Date.now();
+  const cached = rpcResponseCache.get(cacheKey);
+  if (cached && cached.expiresAt > now) {
+    rpcResponseCache.delete(cacheKey);
+    rpcResponseCache.set(cacheKey, cached);
+    return Promise.resolve(cached.value);
+  }
+  const pending = rpcInFlight.get(cacheKey);
+  if (pending) return pending;
+
+  const promise = Promise.resolve()
+    .then(fetcher)
+    .then((value) => {
+      const effectiveTtl = value === null ? Math.min(ttlMs, RPC_NULL_MAX_TTL_MS) : ttlMs;
+      rpcResponseCache.delete(cacheKey);
+      if (rpcResponseCache.size >= RPC_CACHE_MAX) {
+        rpcResponseCache.delete(rpcResponseCache.keys().next().value);
+      }
+      rpcResponseCache.set(cacheKey, { value, expiresAt: Date.now() + effectiveTtl });
+      return value;
+    })
+    .finally(() => {
+      if (rpcInFlight.get(cacheKey) === promise) {
+        rpcInFlight.delete(cacheKey);
+      }
+    });
+  rpcInFlight.set(cacheKey, promise);
+  return promise;
 }
 
 const LS_CATALOG_CACHE_MAX = 8;
@@ -1233,6 +1272,9 @@ export async function getConversationMetrics(requestedConvId, requestedPricing, 
   const includeSubagents = options.includeSubagents !== false;
   const rpcTimeoutMs = Number(options.rpcTimeoutMs) || 2500;
   const discoveryCacheTtlMs = Math.max(0, Number(options.discoveryCacheTtlMs) || 0);
+  const listCacheTtlMs = Math.max(0, Number(options.listCacheTtlMs) || 0);
+  const convCacheTtlMs = Math.max(0, Number(options.convCacheTtlMs) || 0);
+  const metaCacheTtlMs = Math.max(0, Number(options.metaCacheTtlMs) || 0);
   const explicitPath =
     options.transcriptPath && existsSync(options.transcriptPath) ? options.transcriptPath : '';
   const localList =
@@ -1271,40 +1313,50 @@ export async function getConversationMetrics(requestedConvId, requestedPricing, 
   const conversationId = requestedConvId || targetEntry?.conversationId || '';
   const transcriptData = loadTranscriptMetrics(targetEntry?.transcriptPath, options.fallbackModel);
 
+  const lsAddr = process.env.ANTIGRAVITY_LS_ADDRESS || '';
+  const csrfToken = process.env.ANTIGRAVITY_CSRF_TOKEN || '';
   const hasLsEnv = Boolean(
-    !shouldIsolateFromHostLs() &&
-      parseLoopbackLsBase(process.env.ANTIGRAVITY_LS_ADDRESS || '') &&
-      process.env.ANTIGRAVITY_CSRF_TOKEN
+    !shouldIsolateFromHostLs() && parseLoopbackLsBase(lsAddr) && csrfToken
   );
+  const lsScope = `${lsAddr}|${csrfToken}`;
+  const transcriptSig = targetEntry ? `${targetEntry.mtimeMs}:${targetEntry.size}` : 'none';
   const convRpcTimeoutMs = Math.min(rpcTimeoutMs, 1500);
 
   // Run LS metadata, ConversationService, and UserStatus quota/catalog RPCs in parallel
   const [rpcMeta, convRes, recentListRes, childrenListRes, initialCatalog] = await Promise.all([
     hasLsEnv && conversationId
-      ? callLsRpc(
-          'GetCascadeTrajectoryGeneratorMetadata',
-          {
-            cascadeId: conversationId,
-            includeMessages: false,
-          },
-          rpcTimeoutMs
+      ? cachedRpcCall(`${lsScope}|meta|${conversationId}|${transcriptSig}`, metaCacheTtlMs, () =>
+          callLsRpc(
+            'GetCascadeTrajectoryGeneratorMetadata',
+            {
+              cascadeId: conversationId,
+              includeMessages: false,
+            },
+            rpcTimeoutMs
+          )
         )
       : null,
     hasLsEnv && conversationId
-      ? callConversationRpc('GetConversation', { conversationId }, convRpcTimeoutMs)
+      ? cachedRpcCall(`${lsScope}|conv|${conversationId}`, convCacheTtlMs, () =>
+          callConversationRpc('GetConversation', { conversationId }, convRpcTimeoutMs)
+        )
       : null,
     hasLsEnv && includeRecent
-      ? callConversationRpc(
-          'ListConversations',
-          { pageSize: 20, includeArchived: false },
-          convRpcTimeoutMs
+      ? cachedRpcCall(`${lsScope}|list:recent`, listCacheTtlMs, () =>
+          callConversationRpc(
+            'ListConversations',
+            { pageSize: 20, includeArchived: false },
+            convRpcTimeoutMs
+          )
         )
       : null,
     hasLsEnv && conversationId && includeSubagents
-      ? callConversationRpc(
-          'ListConversations',
-          { parentConversationId: conversationId, pageSize: 50, includeArchived: true },
-          convRpcTimeoutMs
+      ? cachedRpcCall(`${lsScope}|list:children|${conversationId}`, listCacheTtlMs, () =>
+          callConversationRpc(
+            'ListConversations',
+            { parentConversationId: conversationId, pageSize: 50, includeArchived: true },
+            convRpcTimeoutMs
+          )
         )
       : null,
     hasLsEnv && includeRecent

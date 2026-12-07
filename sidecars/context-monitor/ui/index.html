@@ -1389,7 +1389,49 @@
       }).join("");
     }
 
+    const ACTIVE_POLL_MS = 3000;
+    const IDLE_POLL_MS = 10000;
+    let pollTimer = null;
+    let inFlight = false;
+    let refreshPending = false;
+
+    function isPaneVisible() {
+      if (document.hidden) return false;
+      const el = document.documentElement;
+      if (!el) return true;
+      return el.clientWidth > 0 && el.clientHeight > 0;
+    }
+
+    function isSessionActive(data) {
+      if (!data) return false;
+      const rs = String(data.runState || "");
+      if (rs === "RUN_STATE_RUNNING" || rs === "RUN_STATE_CANCELLING") return true;
+      return Boolean(data.subagents && Number(data.subagents.runningCount || 0) > 0);
+    }
+
+    function clearPollTimer() {
+      if (pollTimer !== null) {
+        clearTimeout(pollTimer);
+        pollTimer = null;
+      }
+    }
+
+    function scheduleNextPoll() {
+      clearPollTimer();
+      if (!isPaneVisible()) return;
+      const delay = isSessionActive(lastMetricsData) ? ACTIVE_POLL_MS : IDLE_POLL_MS;
+      pollTimer = setTimeout(fetchAndRender, delay);
+    }
+
+    let wasVisible = isPaneVisible();
+
     async function fetchAndRender() {
+      clearPollTimer();
+      if (inFlight) {
+        refreshPending = true;
+        return;
+      }
+      inFlight = true;
       try {
         const q = new URLSearchParams();
         if (autoFollow.checked) {
@@ -1412,16 +1454,36 @@
         renderData(data);
       } catch (e) {
         console.error("Failed to refresh metrics:", e);
+      } finally {
+        inFlight = false;
+        const shouldRunNow = refreshPending && isPaneVisible();
+        refreshPending = false;
+        if (shouldRunNow) {
+          fetchAndRender();
+        } else {
+          scheduleNextPoll();
+        }
       }
     }
 
-    fetchAndRender();
-    setInterval(function() {
-      if (!document.hidden) fetchAndRender();
-    }, 2000);
-    document.addEventListener("visibilitychange", function() {
-      if (!document.hidden) fetchAndRender();
-    });
+    function handleVisibilityChange() {
+      const visible = isPaneVisible();
+      if (visible && !wasVisible) {
+        wasVisible = true;
+        fetchAndRender();
+      } else if (!visible && wasVisible) {
+        wasVisible = false;
+        clearPollTimer();
+      }
+    }
+
+    document.addEventListener("visibilitychange", handleVisibilityChange);
+    if (typeof ResizeObserver !== "undefined" && document.documentElement) {
+      new ResizeObserver(handleVisibilityChange).observe(document.documentElement);
+    }
+    if (wasVisible) {
+      fetchAndRender();
+    }
   </script>
 </body>
 </html>

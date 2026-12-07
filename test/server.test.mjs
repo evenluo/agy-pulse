@@ -75,6 +75,15 @@ describe('Offline UI & HTTP Server', () => {
       'utf-8'
     );
     assert.ok(serverSrc.includes('discoveryCacheTtlMs: 5000'));
+    assert.ok(serverSrc.includes('listCacheTtlMs: 30000'));
+    assert.ok(serverSrc.includes('convCacheTtlMs: 5000'));
+    assert.ok(serverSrc.includes('metaCacheTtlMs: 5000'));
+    assert.equal(HTML_PAGE.includes('setInterval('), false);
+    assert.ok(HTML_PAGE.includes('isPaneVisible'));
+    assert.ok(HTML_PAGE.includes('ResizeObserver'));
+    assert.ok(HTML_PAGE.includes('inFlight'));
+    assert.ok(HTML_PAGE.includes('ACTIVE_POLL_MS'));
+    assert.ok(HTML_PAGE.includes('IDLE_POLL_MS'));
   });
 
   it('preload.js resolves host bootstrap globals, workspace subscriptions, and setTabTitle', async () => {

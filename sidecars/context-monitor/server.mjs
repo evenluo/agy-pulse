@@ -49,6 +49,9 @@ async function buildMetricsPayload(searchParams, hostConvId = '') {
   const clientEtag = searchParams.get('etag') || '';
   const metrics = await getConversationMetrics(requestedConvId, pricing, {
     discoveryCacheTtlMs: 5000,
+    listCacheTtlMs: 30000,
+    convCacheTtlMs: 5000,
+    metaCacheTtlMs: 5000,
   });
   if (clientEtag && metrics.etag === clientEtag) {
     return { unchanged: true, etag: metrics.etag, conversationId: metrics.conversationId };
